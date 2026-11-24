@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closed the OAuth callback listener during test cleanup to prevent CI test runs from reaching the job timeout.
 - Added explicit OAuth listener state tracking so stopped listeners close without waiting indefinitely.
 - Added a two-minute timeout to the Node.js unit test step.
+- Hardened quote trash loading to discard malformed entries and fail closed on invalid retention reference times.
 
 ## [2.4.0] - 2026-10-09
 
