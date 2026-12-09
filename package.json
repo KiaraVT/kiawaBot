@@ -6,14 +6,14 @@
     "luxon": "3.7.2",
     "qs": "6.17.1",
     "tesjs": "1.0.7",
-    "ws": "8.23.0"
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "eslint": "10.15.0",
     "nodemon": "3.1.14"
   },
   "overrides": {
-    "ws": "8.23.0",
+    "ws": "8.23.1",
     "eslint": {
       "cross-spawn": "7.1.1",
       "minimatch": "11.0.12"
