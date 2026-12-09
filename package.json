@@ -43,7 +43,7 @@
   },
   "type": "module",
   "name": "kiara_bot",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "main": "start.js",
   "author": "",
   "license": "ISC",
