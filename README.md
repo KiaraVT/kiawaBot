@@ -75,6 +75,23 @@ KiaraBot supports built-in and user-defined chat commands:
 | `!duel` | `[user]` | Everyone | Initiates or accepts a chat minigame duel between viewers. |
 | `!addincentive` | `<amount>` | Mods / Streamer | Adds a contribution amount toward the active stream goal. |
 | `!updateincentive` | `<command> <goal>` | Mods / Streamer | Configures the incentive trigger command name and target amount. |
+| `!eventon` | None | Broadcaster | Enables event mode for charity and Colo events. |
+| `!eventoff` | None | Broadcaster | Disables event mode. |
+
+---
+
+## Event Mode
+
+Event mode provides a quieter chat experience during charity and Colo events. Only the broadcaster can enable or disable it with `!eventon` and `!eventoff`.
+
+While event mode is enabled:
+
+- Duel commands are blocked, queued duels are cleared, and pending duel timers are cancelled.
+- Timed advertising commands are suspended.
+- Custom commands and unrelated chat commands are blocked.
+- Quote, timezone, shoutout, quote-management, command-management, and incentive-management commands remain available.
+
+The bot persists the mode in `data/eventMode.json` and restores it after a restart. A failed state write leaves the previous mode unchanged and reports the failure in chat.
 
 ---
 

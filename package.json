@@ -12,6 +12,19 @@
     "eslint": "10.15.0",
     "nodemon": "3.1.14"
   },
+  "overrides": {
+    "ws": "8.23.0",
+    "eslint": {
+      "cross-spawn": "7.1.1",
+      "minimatch": "11.0.12"
+    },
+    "@eslint/config-array": {
+      "minimatch": "11.0.12"
+    },
+    "nodemon": {
+      "minimatch": "11.0.12"
+    }
+  },
   "scripts": {
     "test": "node --test",
     "lint": "eslint .",

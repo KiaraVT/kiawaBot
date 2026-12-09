@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added a persistent broadcaster-controlled event mode for charity and Colo events. Event mode suppresses meme commands, duels, and timed advertising while preserving quote and timezone commands.
+
 ### Security
-- Updated Axios to 1.21.1 and ws to 8.23.0 to include upstream security fixes.
-- Downgraded Nodemon to 3.1.11 to avoid the vulnerable Minimatch 10 dependency range.
+- Updated Axios to 1.21.1 and forced ws to 8.23.0 to include upstream security fixes.
+- Forced Cross-spawn to 7.1.1 and Minimatch to 11.0.12 to resolve development-tool advisories.
 
 ### Changed
 - Updated Express to 5.3.0 and `actions/setup-node` to 7.1.0.
@@ -34,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the `quality-review-pr.yml` and `security-review-pr.yml` caller workflows.
 
 ### Fixed
+- Consolidated atomic JSON writes and corrupt-file preservation into a shared file utility.
+- Restored bounded retry backoff for atomic writes and kept streak persistence failures non-fatal.
 - Closed the OAuth callback listener during test cleanup to prevent CI test runs from reaching the job timeout.
 - Added explicit OAuth listener state tracking so stopped listeners close without waiting indefinitely.
 - Added a two-minute timeout to the Node.js unit test step.

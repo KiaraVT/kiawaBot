@@ -139,6 +139,15 @@ export function processStreamStartStreak(streakPath, startedAtStr, io = {}) {
     }
 
     const writeFn = io.writeFn || (() => {});
+    const writeStreakState = (data) => {
+        try {
+            writeFn(streakPath, data, { spaces: 2, EOL: "\n" });
+            return true;
+        } catch (error) {
+            console.error(`[Streaks] Failed to write streak file to ${streakPath}:`, error?.message || String(error));
+            return false;
+        }
+    };
 
     if (!streakList || typeof streakList !== "object") {
         const initial = {
@@ -146,7 +155,9 @@ export function processStreamStartStreak(streakPath, startedAtStr, io = {}) {
             Current_Stream: { Start: startedAtStr },
             Users: {}
         };
-        writeFn(streakPath, initial, { spaces: 2, EOL: "\n" });
+        if (!writeStreakState(initial)) {
+            return { updated: false, reason: "write_error" };
+        }
         return { updated: true, reason: "initialized_new_file" };
     }
 
@@ -178,7 +189,9 @@ export function processStreamStartStreak(streakPath, startedAtStr, io = {}) {
     if (!lastEnd) {
         streakList.Last_Stream.Start = streakList.Current_Stream.Start;
         streakList.Current_Stream.Start = startedAtStr;
-        writeFn(streakPath, streakList, { spaces: 2, EOL: "\n" });
+        if (!writeStreakState(streakList)) {
+            return { updated: false, reason: "write_error" };
+        }
         return { updated: true, reason: "null_last_end" };
     }
 
@@ -190,7 +203,9 @@ export function processStreamStartStreak(streakPath, startedAtStr, io = {}) {
         streakList.Last_Stream.End = "";
         streakList.Last_Stream.Start = streakList.Current_Stream.Start;
         streakList.Current_Stream.Start = startedAtStr;
-        writeFn(streakPath, streakList, { spaces: 2, EOL: "\n" });
+        if (!writeStreakState(streakList)) {
+            return { updated: false, reason: "write_error" };
+        }
 
         return { updated: true, reason: "end_detection_failed" };
     }
@@ -201,7 +216,9 @@ export function processStreamStartStreak(streakPath, startedAtStr, io = {}) {
     if (io.onStreakReset) {
         io.onStreakReset();
     }
-    writeFn(streakPath, streakList, { spaces: 2, EOL: "\n" });
+    if (!writeStreakState(streakList)) {
+        return { updated: false, reason: "write_error" };
+    }
     return { updated: true, reason: "standard_update" };
 }
 

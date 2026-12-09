@@ -352,6 +352,19 @@ test("processStreamStartStreak - initializes new streak file when data is missin
     assert.equal(written.Last_Stream.Start, "2026-10-09T08:00:00Z");
 });
 
+test("processStreamStartStreak - contains persistence failures", () => {
+    const io = {
+        readFn: () => null,
+        writeFn: () => {
+            throw new Error("write failure");
+        }
+    };
+
+    const result = processStreamStartStreak("path.json", "2026-10-09T08:00:00Z", io);
+    assert.equal(result.updated, false);
+    assert.equal(result.reason, "write_error");
+});
+
 test("processStreamStartStreak - prevents updates within 5-hour restart window", () => {
     const existing = {
         Current_Stream: { Start: "2026-10-09T08:00:00Z" },
