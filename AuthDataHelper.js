@@ -1,6 +1,6 @@
 import fs from "fs"
 import path from "path"
-import crypto from "node:crypto"
+import { replaceJsonFileWithQuarantine } from "./fileUtils.js"
 
 /**
  * Recursively merges source object into target object.
@@ -106,54 +106,35 @@ export default class AuthDataHelper {
             }
             this.data = deepMerge(this.defaultData, parsed);
         } catch (err) {
-            const timestamp = `${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-            const corruptedPath = `${this.dataPath}.corrupted.${timestamp}`;
-            const tempPath = `${this.dataPath}.tmp.${timestamp}`;
+            let diskValid = false;
+            let parsedDisk = null;
             try {
-                if (fs.existsSync(this.dataPath)) {
-                    let diskValid = false;
-                    let parsedDisk = null;
-                    try {
-                        const raw = fs.readFileSync(this.dataPath, "utf8");
-                        parsedDisk = JSON.parse(raw);
-                        if (parsedDisk && typeof parsedDisk === "object" && !Array.isArray(parsedDisk)) {
-                            diskValid = true;
-                        }
-                    } catch {
-                        diskValid = false;
-                    }
-
-                    if (diskValid) {
-                        this.data = deepMerge(this.defaultData, parsedDisk);
-                        if (this.statusCallback) this.statusCallback("loaded");
-                        return;
-                    }
-
-                    fs.writeFileSync(tempPath, JSON.stringify(this.defaultData, null, 2), { mode: 0o600 });
-                    safeSetPermission(tempPath, 0o600);
-
-                    fs.renameSync(this.dataPath, corruptedPath);
-
-                    try {
-                        fs.renameSync(tempPath, this.dataPath);
-                    } catch (replaceErr) {
-                        if (fs.existsSync(corruptedPath)) {
-                            fs.renameSync(corruptedPath, this.dataPath);
-                        }
-                        throw replaceErr;
-                    }
-                    safeSetPermission(this.dataPath, 0o600);
-                    console.error(`Error parsing Auth Data file (${err.message}). Preserved corrupted file as ${corruptedPath} and initialized default file.`);
+                const raw = fs.readFileSync(this.dataPath, "utf8");
+                parsedDisk = JSON.parse(raw);
+                if (parsedDisk && typeof parsedDisk === "object" && !Array.isArray(parsedDisk)) {
+                    diskValid = true;
                 }
-            } catch (backupErr) {
-                if (fs.existsSync(tempPath)) {
-                    try {
-                        fs.unlinkSync(tempPath);
-                    } catch (unlinkErr) {
-                        console.warn("[AuthDataHelper] Failed to clean up temp file:", unlinkErr.message);
-                    }
-                }
-                console.error(`Error preserving corrupted Auth Data file: ${backupErr.message}`);
+            } catch {
+                diskValid = false;
+            }
+
+            if (diskValid) {
+                this.data = deepMerge(this.defaultData, parsedDisk);
+                if (this.statusCallback) this.statusCallback("loaded");
+                return;
+            }
+
+            try {
+                const { corruptedPath } = replaceJsonFileWithQuarantine(
+                    this.dataPath,
+                    this.defaultData,
+                    { spaces: 2, mode: 0o600 },
+                    { errorLabel: "[AuthDataHelper]" }
+                );
+                safeSetPermission(this.dataPath, 0o600);
+                console.error(`Error parsing Auth Data file (${err.message}). Preserved corrupted file as ${corruptedPath} and initialized default file.`);
+            } catch (backupError) {
+                console.error(`Error preserving corrupted Auth Data file: ${backupError.message}`);
             }
             this.data = deepMerge({}, this.defaultData);
         }

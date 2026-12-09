@@ -1,15 +1,51 @@
 import TES from "tesjs";
 import axios from "axios";
 import path from 'path';
+import os from 'os';
 import { fileURLToPath } from "url";
 import jsonfile from "jsonfile";
 const quote_Path = './data/quotes.json';
 const streak_Path = './data/streaks.json';
 const command_Path = './data/command_List.json';
 const isMainModule = Boolean(process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]));
+
+/**
+ * Resolve the event-mode state path.
+ *
+ * @internal Test-only seam for validating the temporary-directory guard.
+ * @returns {string}
+ */
+export function resolveEventModePath() {
+    const defaultPath = './data/eventMode.json';
+    const configuredPath = process.env.EVENT_MODE_PATH;
+    if (!configuredPath) {
+        return defaultPath;
+    }
+    if (process.env.NODE_ENV !== "test") {
+        console.warn("[EventMode] Ignoring EVENT_MODE_PATH outside the test environment.");
+        return defaultPath;
+    }
+
+    const resolvedPath = path.resolve(configuredPath);
+    const temporaryRoot = path.resolve(os.tmpdir());
+    const relativePath = path.relative(temporaryRoot, resolvedPath);
+    if (!relativePath || relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+        throw new Error("EVENT_MODE_PATH must point to a file within the temporary directory during tests");
+    }
+    return resolvedPath;
+}
+
+const eventMode_Path = resolveEventModePath();
 import AuthDataHelper from "./AuthDataHelper.js";
 import IncentiveHelper from "./IncentiveHelper.js";
 import QuoteHelper, {castIdToNumber} from "./QuoteHelper.js";
+import {
+    EventModeState,
+    canManageEventMode,
+    parseChatCommand,
+    shouldProcessChatCommand
+} from "./EventModeHelper.js";
+import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
 import { WebSocketServer } from "ws";
 import express from "express"
 import { formatAxiosError, redactSensitiveUrl, redactSensitiveData } from "./errorUtils.js";
@@ -56,7 +92,8 @@ if (!fs.existsSync(dataDir)) {
 const defaultFiles = [
     { path: quote_Path, content: [] },
     { path: streak_Path, content: {} },
-    { path: command_Path, content: [] }
+    { path: command_Path, content: [] },
+    { path: eventMode_Path, content: { enabled: false } }
 ];
 
 defaultFiles.forEach(({ path, content }) => {
@@ -69,6 +106,14 @@ defaultFiles.forEach(({ path, content }) => {
         }
     }
 });
+
+const eventModeState = new EventModeState(eventMode_Path);
+try {
+    eventModeState.load();
+    console.info(`[EventMode] Event mode is ${eventModeState.isEnabled() ? "ON" : "OFF"}`);
+} catch (error) {
+    console.error("[EventMode] Could not load the event mode state:", error);
+}
 
 try {
     if (fs.existsSync(streak_Path)) {
@@ -539,8 +584,13 @@ export {
     updateStreaks,
     streamAttendanceTracker,
     handleTimedCommandsInterval,
+    handleChatMessage,
+    eventModeState,
     messageHandler
 };
+
+// Test-only seams for deterministic behavioral coverage.
+export { getActiveDuelTimeoutCount, getDuelQueueLength, processDuelQueue };
 
 
 //send a GET request to the Twitch API
@@ -1323,46 +1373,21 @@ function updateStreaks(userID, userName, sayItOutLoud = false) {
     streamAttendanceTracker.markStreaked(userID);
 }
 
-function writeAtomicSync(filePath,data,options, retries=3,delay =100){
-    console.log('writing to file')
-    const tempName=`${Date.now()}`;
-    const tempPath=`${path.dirname(filePath)}/.${tempName}.tmp`;
-    jsonfile.writeFileSync(tempPath, data, options);
-    try {
-        fs.renameSync(tempPath,filePath);
-        return;
-    }
-    catch (error) {
-        if (retries>0) {
-            console.log(`Error writing file ${filePath}, retrying`);
-        }
-        else{
-            console.log(`Failed after maximum retry attempts. ${error.message}`)
-        }
-        try {
-            fs.unlinkSync(tempPath);
-            console.log('File deleted successfully');
-        }
-        catch (err) {
-            console.error('Error deleting file:', err);
-        }
-    
-        if (retries>0) {
-            setTimeout(() => {writeAtomicSync(filePath,data,options,retries-1,delay+1000)},delay);
-        }
-    }
-}
 tesManager.queueSubscription('stream.online', subCondition, event => {
-    console.info("[Streaks] Stream online detected");
-    const streakResult = processStreamStartStreak(streak_Path, event?.started_at, {
-        readFn: jsonfile.readFileSync,
-        writeFn: writeAtomicSync,
-        onStreakReset: () => {
-            streamAttendanceTracker.clear();
+    try {
+        console.info("[Streaks] Stream online detected");
+        const streakResult = processStreamStartStreak(streak_Path, event?.started_at, {
+            readFn: jsonfile.readFileSync,
+            writeFn: writeAtomicSync,
+            onStreakReset: () => {
+                streamAttendanceTracker.clear();
+            }
+        });
+        if (!streakResult?.updated) {
+            console.warn(`[Streaks] Stream start streak was not updated: ${streakResult?.reason || 'unknown'}`);
         }
-    });
-    if (!streakResult?.updated) {
-        console.warn(`[Streaks] Stream start streak was not updated: ${streakResult?.reason || 'unknown'}`);
+    } catch (error) {
+        console.error("[Streaks] Failed to handle the stream online event:", error);
     }
 });
 
@@ -1379,15 +1404,34 @@ tesManager.queueSubscription('stream.offline', subCondition, event => {
     }
     //update stream times
     streak_List.Last_Stream.Backup_End = getUtcNowIsoString();
-    writeAtomicSync(streak_Path, streak_List, { spaces: 2, EOL: "\n" });
-    console.log('Stream Ended, logged to streaks');
+    try {
+        writeAtomicSync(streak_Path, streak_List, { spaces: 2, EOL: "\n" });
+        console.log('Stream Ended, logged to streaks');
+    } catch (error) {
+        console.error("[Streaks] Failed to persist the stream end state:", error);
+    }
 });
 
+/**
+ * Route one chat event through a message handler.
+ *
+ * @param {object} tags
+ * @param {Function} handler Test-only injection seam.
+ * @param {object} handlerOptions Test-only injection seam.
+ * @returns {Promise<boolean>}
+ */
+async function handleChatMessage(tags, handler = messageHandler, handlerOptions = {}) {
+    try {
+        await handler(tags, handlerOptions);
+        return true;
+    } catch (error) {
+        console.error("[Chat] Failed to handle message:", error);
+        return false;
+    }
+}
+
 tesManager.queueSubscription('channel.chat.message', subCondition2, tags => {
-            // First, print the message to the program's console.
-        messageHandler(tags);
-
-
+    handleChatMessage(tags);
 });
 
 let streamInfo = null;
@@ -1504,41 +1548,145 @@ tesManager.queueSubscription("channel.subscription.message", subCondition, event
 });
 
 /***************************************
- *         D D D D DUEL!!!!!!          *
+ *             EVENT MODE              *
  ***************************************/
 let Duelers = [];
-let duelInterval = null;
-if (isMainModule) {
-    duelInterval = setInterval(() => {
+const activeDuelTimeouts = new Set();
+
+/**
+ * Return the current duel queue length.
+ *
+ * @internal Test-only seam for deterministic behavioral coverage.
+ * @returns {number}
+ */
+function getDuelQueueLength() {
+    return Duelers.length;
+}
+
+function scheduleDuelAction(callback, delayMs) {
+    const timeout = setTimeout(() => {
+        activeDuelTimeouts.delete(timeout);
+        callback();
+    }, delayMs);
+    activeDuelTimeouts.add(timeout);
+    return timeout;
+}
+
+function cancelActiveDuels() {
+    for (const timeout of activeDuelTimeouts) {
+        clearTimeout(timeout);
+    }
+    activeDuelTimeouts.clear();
+    Duelers = [];
+}
+
+async function setEventMode(enabled, options = {}) {
+    const state = options.state || eventModeState;
+    const notify = options.notify || ((message) => postMessage(botID, message));
+    const cancelDuels = options.cancelDuels || cancelActiveDuels;
+    const previousEnabled = state.isEnabled();
+
+    try {
+        state.setEnabled(enabled);
+    } catch (error) {
+        if (typeof state.restoreEnabled === "function") {
+            try {
+                state.restoreEnabled(previousEnabled);
+            } catch (restoreError) {
+                console.error("[EventMode] Could not restore the previous event mode state:", restoreError);
+            }
+        }
+        console.error("[EventMode] Could not persist the event mode state:", error);
+        try {
+            await notify("Event mode could not be changed. Check the bot logs.");
+        } catch (chatError) {
+            console.error("[EventMode] Could not report the persistence failure:", chatError);
+        }
+        return false;
+    }
+
+    if (enabled) {
+        cancelDuels();
+    }
+
+    console.info(`[EventMode] Event mode is ${enabled ? "ON" : "OFF"}`);
+    try {
+        await notify(`Event mode ${enabled ? "ON kiawaCheer" : "OFF kiawaYay"}`);
+    } catch (chatError) {
+        console.error("[EventMode] Could not announce the event mode state:", chatError);
+    }
+    return true;
+}
+
+/***************************************
+ *         D D D D DUEL!!!!!!          *
+ ***************************************/
+/**
+ * Return the number of scheduled duel actions.
+ *
+ * @internal Test-only seam for deterministic behavioral coverage.
+ * @returns {number}
+ */
+function getActiveDuelTimeoutCount() {
+    return activeDuelTimeouts.size;
+}
+
+/**
+ * Process queued duels and schedule their outcome actions.
+ *
+ * @internal Test-only injection seam for deterministic behavioral coverage.
+ * @param {object} options
+ * @returns {void}
+ */
+function processDuelQueue(options = {}) {
+    const notify = options.notify || ((message) => postMessage(botID, message));
+    const serverBoopFn = options.serverBoopFn || serverBoop;
+
+    // queued duels are dropped so nobody gets timed out during an event
+    if (eventModeState.isEnabled()) {
+        cancelActiveDuels();
+        return;
+    }
     if (Duelers.length > 1) {
         let dueler1 = Duelers[0];
         let dueler2 = Duelers[1];
-        postMessage(botID, `Attention Chat! @${dueler1.dueler} is about to duel @${dueler2.dueler}!!`);
-        setTimeout(() => { postMessage(botID, `will ${dueler2.dueler}'s ${dueler2.weapon} be enough to defeat ${dueler1.dueler}'s ${dueler1.weapon}? Duelists take your places!`) }, 1000);
-        setTimeout(() => { postMessage(botID, `Fire in 3!`) }, 3000);
-        setTimeout(() => { postMessage(botID, `2!`) }, 4000);
-        setTimeout(() => { postMessage(botID, `1!`) }, 5000);
+        notify(`Attention Chat! @${dueler1.dueler} is about to duel @${dueler2.dueler}!!`);
+        scheduleDuelAction(() => {
+            notify(`will ${dueler2.dueler}'s ${dueler2.weapon} be enough to defeat ${dueler1.dueler}'s ${dueler1.weapon}? Duelists take your places!`);
+        }, 1000);
+        scheduleDuelAction(() => { notify(`Fire in 3!`); }, 3000);
+        scheduleDuelAction(() => { notify(`2!`); }, 4000);
+        scheduleDuelAction(() => { notify(`1!`); }, 5000);
         //blow up somebody
-        setTimeout(() => {
+        scheduleDuelAction(() => {
+            if (eventModeState.isEnabled()) {
+                Duelers = [];
+                return;
+            }
+
             //coin flip for the winnter
             const coinFlip = crypto.randomInt(0, 2);
             //player 1 wins
             if (coinFlip === 1) {
-                postMessage(botID, `@${dueler1.dueler} obliterated @${dueler2.dueler} with amazing use of their ${dueler1.weapon}`);
-                serverBoop(`${dueler2.duelerID}`, 60 * 5, `Killed by ${dueler1.dueler}'s ${dueler1.weapon}`)
+                notify(`@${dueler1.dueler} obliterated @${dueler2.dueler} with amazing use of their ${dueler1.weapon}`);
+                serverBoopFn(`${dueler2.duelerID}`, 60 * 5, `Killed by ${dueler1.dueler}'s ${dueler1.weapon}`)
             }
 
             //player 2 wins
             else {
-                postMessage(botID, `@${dueler2.dueler} obliterated @${dueler1.dueler} with amazing use of their ${dueler2.weapon}`);
-                serverBoop(`${dueler1.duelerID}`, 60 * 5, `Killed by ${dueler2.dueler}'s ${dueler2.weapon}`)
+                notify(`@${dueler2.dueler} obliterated @${dueler1.dueler} with amazing use of their ${dueler2.weapon}`);
+                serverBoopFn(`${dueler1.duelerID}`, 60 * 5, `Killed by ${dueler2.dueler}'s ${dueler2.weapon}`)
             };
             //cleanup and remove contestants from array
             Duelers = Duelers.slice(2);
         }
             , 6000);
     }
-    }, 15 * 1000);
+}
+
+let duelInterval = null;
+if (isMainModule) {
+    duelInterval = setInterval(processDuelQueue, 15 * 1000);
 }
 
 // function updateIncentiveFile() {
@@ -1555,36 +1703,38 @@ if (isMainModule) {
 // }
 
 //this function will search the command list file and if it finds a command, will send the response to chat
-function postCommand(command) {
-    jsonfile.readFile(command_Path, async function(err, command_List) {
-        if (err) {
-            console.error(err);
+async function postCommand(command) {
+    try {
+        const commandList = await jsonfile.readFile(command_Path);
+        const commandInfo = commandList.find((search) => search.Tag === command);
+        if (!commandInfo) {
+            return;
         }
-
-        //Search the existing command file and see if the command exists
-        var command_Info = command_List.find(
-            (search) => {
-                return search.Tag === command;
-            }
-        );
-        //format all the bullshit and spit it out in the chat
-        try {
-            var command_Output = command_Info.Response
-            postMessage(botID, command_Output);
-        }
-        catch (error) {
-            console.error(err);
-        }
-    });
+        postMessage(botID, commandInfo.Response);
+    } catch (error) {
+        console.error("[Command] Failed to post command:", error);
+    }
 }
 //these two variables track activity and which timed command we are currently at.
 let activityDetection = false;
 let commandIndex = 0;
 
-function handleTimedCommandsInterval() {
+/**
+ * Run one timed-command interval tick.
+ *
+ * @param {object} options Test-only injection seam for command delivery.
+ * @returns {void}
+ */
+function handleTimedCommandsInterval(options = {}) {
+    const postCommandFn = options.postCommandFn || postCommand;
+
+    // no advertising during an event
+    if (eventModeState.isEnabled()) {
+        return;
+    }
     if (activityDetection === true) {
         if (timedCommands.length > 0) {
-            postCommand(timedCommands[commandIndex]);
+            postCommandFn(timedCommands[commandIndex]);
             commandIndex = safeRotateIndex(commandIndex, timedCommands.length);
         }
         activityDetection = false;
@@ -1603,7 +1753,15 @@ if (isMainModule) {
 
 
 //message handler
-async function messageHandler(tags) {
+/**
+ * Handle one chat message.
+ *
+ * @param {object} tags
+ * @param {object} options Test-only injection seam for event-mode state and notifications.
+ * @returns {Promise<void>}
+ */
+async function messageHandler(tags, options = {}) {
+            const notify = options.notify || ((chatMessage) => postMessage(botID, chatMessage));
             const user_id=tags["chatter_user_id"];
             const message=tags.message.text;
             const channel=tags["chatter_user_name"];
@@ -1655,6 +1813,22 @@ async function messageHandler(tags) {
     // Ignore echoed messages.
     if (channel==="kiawa_bot") return;
 
+    const {command, args} = parseChatCommand(message);
+
+    // Event mode suppresses meme and spam commands during charity events.
+    if (!shouldProcessChatCommand(command, eventModeState.isEnabled())) {
+        return;
+    }
+
+    if (command === "!eventon" || command === "!eventoff") {
+        if (!canManageEventMode(isbroadcaster)) {
+            notify(`@${channel}, only the broadcaster can change event mode.`);
+            return;
+        }
+        await setEventMode(command === "!eventon", options);
+        return;
+    }
+
     if (message.toLowerCase() === '!hello') {
         // "@alca, heya!"
         postMessage(botID, `@${channel}, heya!`);
@@ -1704,12 +1878,6 @@ async function messageHandler(tags) {
             postMessage(botID, `@${channel} is ${pick}% seiso kiawaPray`);
         }
     }
-    //split the message to pull out the command from the first word
-    //creates an array of space delimited entries
-    const args = message.split(/\s+/);
-
-    //take the first entry and convert to lowercase, this is to check for addquote or quote command
-    var command = args[0].toLowerCase();
     ///////////////////////////////////
     //                               //
     //                               //
@@ -2046,10 +2214,7 @@ async function messageHandler(tags) {
     //                               //
     ///////////////////////////////////
 
-    //Check if the message has an "!" in it
-    if (command.charAt(0) === '!') {
-        //remove "!" from the search text
-        command = command.slice(1);
-        postCommand(command);
+    if (command) {
+        postCommand(command.slice(1));
     }
 }; //on message top level bracket
