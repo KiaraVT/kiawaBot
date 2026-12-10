@@ -136,7 +136,7 @@ jobs:
       checks: write
       contents: read
       pull-requests: write
-    uses: abuzucom/agents-personas/.github/workflows/euler-quality-review.yml@1649e5c9710fd85d6cca12006e344af27a5404a6
+    uses: abuzucom/agents-personas/.github/workflows/euler-quality-review.yml@9d9b9e719975ee42e0add010fb51ac068f5eeda8
     with:
       personas_ref: "1649e5c9710fd85d6cca12006e344af27a5404a6"
       pr_number: ${{ needs.resolve.outputs.pr_number }}
