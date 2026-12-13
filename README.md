@@ -237,7 +237,7 @@ python scripts/check_policy_drift.py
 
 ## Automated Pull Request Reviews (agents-personas)
 
-Reviewer personas run on the shared review engine in [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas), pinned at commit `1649e5c9710fd85d6cca12006e344af27a5404a6`. The engine resolves the pull request, builds the review case, calls the model, and publishes one check run and one comment per persona.
+Reviewer personas run on the shared review engine in [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas), pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The engine resolves the pull request, builds the review case, calls the model, and publishes one check run and one comment per persona.
 
 ### Always-on personas
 

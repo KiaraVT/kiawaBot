@@ -6,7 +6,7 @@ The PR privacy reviewer applies the havel persona policy to pull requests. The r
 
 ## Pins
 
-- `agents-personas`: commit `1649e5c9710fd85d6cca12006e344af27a5404a6`, release `v1.0.0`.
+- `agents-personas`: commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`, release `v1.6.2`.
 - `havel-privacy-review.yml`: the same commit, through the `uses:` pin.
 - `personas_ref`: the same commit, through the workflow input. The engine rejects a tag or a branch name.
 - `all-full.md`: `reviewers/havel/bundles/all-full.md` at the same commit. The bundle is the prompt the persona sends.
@@ -23,6 +23,7 @@ The caller leaves the `regimes` input empty. The review applies the baseline pri
 - Permissions: the caller job declares `checks: write`, `contents: read`, and `pull-requests: write`.
 - Review (`havel` job): calls `havel-privacy-review.yml` with `fork_review: true` and `fail_on_block: true`, mapping `${{ secrets.OLLAMA_API_KEY || secrets.MODEL_API_KEY }}` to secret `MODEL_API_KEY`.
 - Check run: the engine publishes `havel / privacy`. A BLOCK verdict fails the check. A NEEDS-HUMAN verdict warns and concludes neutral.
+- Failure comment: when the engine ends the review without a verdict, it posts one comment that carries the marker `persona-review-failed: havel / privacy`. The check run stays failed, and the engine publishes no finding. The annotation job leaves that comment alone, because it matches the `persona-review: havel / privacy` marker.
 - Reuse: the engine reuses an earlier failing check run that carries the same review key. A passing result always reruns the review.
 - Comment annotation (`annotate` job): runs after the persona jobs complete, prepending a reference header pointing to `docs/pr-privacy-review.md` on review comments matching marker `persona-review: havel / privacy` or the heading `Havel privacy review:`.
 
@@ -38,7 +39,7 @@ The engine treats the pull request title, description, and diff as untrusted tex
 
 ## Policy Provenance and Drift Detection
 
-This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `1649e5c9710fd85d6cca12006e344af27a5404a6`. Source file: [reviewers/havel/bundles/all-full.md](https://github.com/abuzucom/agents-personas/blob/1649e5c9710fd85d6cca12006e344af27a5404a6/reviewers/havel/bundles/all-full.md).
+This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. Source file: [reviewers/havel/bundles/all-full.md](https://github.com/abuzucom/agents-personas/blob/9d9b9e719975ee42e0add010fb51ac068f5eeda8/reviewers/havel/bundles/all-full.md).
 
 Run `python scripts/check_policy_drift.py` to verify local policy integrity against the upstream SHA-256 digest (`54678326a00f34b23fb19be85c54d8db9200a343affb4d61e4c812122272aa0b`).
 

@@ -6,7 +6,7 @@ The PR user interface reviewer applies the adorno persona policy to pull request
 
 ## Pins
 
-- `agents-personas`: commit `1649e5c9710fd85d6cca12006e344af27a5404a6`, release `v1.0.0`.
+- `agents-personas`: commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`, release `v1.6.2`.
 - `adorno-ui-review.yml`: the same commit, through the `uses:` pin.
 - `personas_ref`: the same commit, through the workflow input. The engine rejects a tag or a branch name.
 - `ui-full.md`: `reviewers/adorno/bundles/ui-full.md` at the same commit. The bundle is the prompt the persona sends.
@@ -19,6 +19,7 @@ The PR user interface reviewer applies the adorno persona policy to pull request
 - Permissions: the caller job declares `checks: write`, `contents: read`, and `pull-requests: write`.
 - Review (`adorno` job): calls `adorno-ui-review.yml` with `fork_review: true` and `fail_on_block: true`, mapping `${{ secrets.OLLAMA_API_KEY || secrets.MODEL_API_KEY }}` to secret `MODEL_API_KEY`.
 - Check run: the engine publishes `adorno / ui`. A BLOCK verdict fails the check. A NEEDS-HUMAN verdict warns and concludes neutral.
+- Failure comment: when the engine ends the review without a verdict, it posts one comment that carries the marker `persona-review-failed: adorno / ui`. The check run stays failed, and the engine publishes no finding. The annotation job leaves that comment alone, because it matches the `persona-review: adorno / ui` marker.
 - Reuse: the engine reuses an earlier failing check run that carries the same review key. A passing result always reruns the review.
 - Comment annotation (`annotate` job): runs after the persona jobs complete, prepending a reference header pointing to `docs/pr-ui-review.md` on review comments matching marker `persona-review: adorno / ui` or the heading `Adorno ui review:`.
 
@@ -34,7 +35,7 @@ The engine treats the pull request title, description, and diff as untrusted tex
 
 ## Policy Provenance and Drift Detection
 
-This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `1649e5c9710fd85d6cca12006e344af27a5404a6`. Source file: [reviewers/adorno/bundles/ui-full.md](https://github.com/abuzucom/agents-personas/blob/1649e5c9710fd85d6cca12006e344af27a5404a6/reviewers/adorno/bundles/ui-full.md).
+This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. Source file: [reviewers/adorno/bundles/ui-full.md](https://github.com/abuzucom/agents-personas/blob/9d9b9e719975ee42e0add010fb51ac068f5eeda8/reviewers/adorno/bundles/ui-full.md).
 
 Run `python scripts/check_policy_drift.py` to verify local policy integrity against the upstream SHA-256 digest (`394bc982c58672213afa53dc7a678c65e7a1c64d0d1a078829a6bb8aa9dc7d08`).
 

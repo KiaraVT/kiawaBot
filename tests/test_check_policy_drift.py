@@ -22,7 +22,7 @@ from scripts.check_policy_drift import (
     verify_policy,
 )
 
-PERSONAS_REF = "1649e5c9710fd85d6cca12006e344af27a5404a6"
+PERSONAS_REF = "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
 BASE_URL = f"https://raw.githubusercontent.com/abuzucom/agents-personas/{PERSONAS_REF}"
 
 

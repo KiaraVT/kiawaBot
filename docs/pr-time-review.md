@@ -6,7 +6,7 @@ The PR time reviewer applies the generay persona policy to pull requests. The re
 
 ## Pins
 
-- `agents-personas`: commit `1649e5c9710fd85d6cca12006e344af27a5404a6`, release `v1.0.0`.
+- `agents-personas`: commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`, release `v1.6.2`.
 - `generay-time-review.yml`: the same commit, through the `uses:` pin.
 - `personas_ref`: the same commit, through the workflow input. The engine rejects a tag or a branch name.
 - `TIME.md` and `SYNC.md`: `reviewers/generay/TIME.md` and `reviewers/generay/SYNC.md` at the same commit.
@@ -20,6 +20,7 @@ The PR time reviewer applies the generay persona policy to pull requests. The re
 - Review (`generay` job): calls `generay-time-review.yml` with `fork_review: true` and `fail_on_block: true`, mapping `${{ secrets.OLLAMA_API_KEY || secrets.MODEL_API_KEY }}` to secret `MODEL_API_KEY`. The wrapper requires the key.
 - Prescan filter: `exclude_paths` holds `tests/**`. The deterministic prescan skips test files, which hold flagged patterns on purpose. The model still reviews them.
 - Check run: the engine publishes `generay / time`. A BLOCK verdict fails the check. A NEEDS-HUMAN verdict warns and concludes neutral.
+- Failure comment: when the engine ends the review without a verdict, it posts one comment that carries the marker `persona-review-failed: generay / time`. The check run stays failed, and the engine publishes no finding. The annotation job leaves that comment alone, because it matches the `persona-review: generay / time` marker.
 - Reuse: the engine reuses an earlier failing check run that carries the same review key. A passing result always reruns the review.
 - Comment annotation (`annotate` job): runs after the persona jobs complete, prepending a reference header pointing to `docs/pr-time-review.md` on review comments matching marker `persona-review: generay / time` or the heading `Generay time review:`.
 
@@ -35,7 +36,7 @@ The engine treats the pull request title, description, and diff as untrusted tex
 
 ## Policy Provenance and Drift Detection
 
-This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `1649e5c9710fd85d6cca12006e344af27a5404a6`. Source files: [reviewers/generay/TIME.md](https://github.com/abuzucom/agents-personas/blob/1649e5c9710fd85d6cca12006e344af27a5404a6/reviewers/generay/TIME.md) and [reviewers/generay/SYNC.md](https://github.com/abuzucom/agents-personas/blob/1649e5c9710fd85d6cca12006e344af27a5404a6/reviewers/generay/SYNC.md).
+This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. Source files: [reviewers/generay/TIME.md](https://github.com/abuzucom/agents-personas/blob/9d9b9e719975ee42e0add010fb51ac068f5eeda8/reviewers/generay/TIME.md) and [reviewers/generay/SYNC.md](https://github.com/abuzucom/agents-personas/blob/9d9b9e719975ee42e0add010fb51ac068f5eeda8/reviewers/generay/SYNC.md).
 
 Run `python scripts/check_policy_drift.py` to verify local policy integrity against the upstream SHA-256 digests (`9094933fb3a08c6b8f540d226f169308f6bf44ef5ad5dd32e0097d901d6fc9d7` and `7743e74daba5d4a74533c4d05d63868df25647fd2196bf77b00c5cce907ff367`).
 
