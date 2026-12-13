@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Extended `AGENTS.md` with a workflow section, commit attribution requirements, a label-change prohibition, and prose style guidance adopted from `abuzucom/agents` and `abuzucom/portableops`.
+- Added FrankerFaceZ and BetterTTV emote support to the chat overlay. A new `EmoteHelper` service fetches global and channel emotes with a cache, a unified ban list, and per-request timeouts. The webserver exposes `/api/emotes` and `/api/emotes/refresh`, and the broadcaster-only `!refreshemotes` chat command refreshes the cache and notifies connected chat widgets.
 
 ### Changed
 - Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.

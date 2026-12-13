@@ -13,6 +13,8 @@ export default [
                 Buffer: "readonly",
                 URL: "readonly",
                 fetch: "readonly",
+                AbortController: "readonly",
+                AbortSignal: "readonly",
                 WebSocket: "readonly"
             }
         },
