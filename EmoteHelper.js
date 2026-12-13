@@ -4,6 +4,7 @@
  */
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const BTTV_GLOBAL_URL = "https://api.betterttv.net/3/cached/emotes/global";
 const BTTV_CHANNEL_URL = "https://api.betterttv.net/3/cached/users/twitch/";
 const BTTV_CDN_BASE = "https://cdn.betterttv.net/emote/";
@@ -94,6 +95,7 @@ export default class EmoteHelper {
      * @param {string[]} [options.banList=[]] - Single unified ban list of emote codes.
      * @param {string[]} [options.denyList=[]] - Alias for banList.
      * @param {number} [options.ttlMs=1800000] - Cache time-to-live in ms.
+     * @param {number} [options.requestTimeoutMs=5000] - Per-request timeout in ms.
      * @param {typeof fetch} [options.fetchFn] - Custom fetch implementation for testing.
      */
     constructor(options = {}) {
@@ -103,9 +105,32 @@ export default class EmoteHelper {
         const initialBans = options.banList || options.denyList || [];
         this.banList = new Set(Array.isArray(initialBans) ? initialBans : []);
         this.ttlMs = typeof options.ttlMs === "number" ? options.ttlMs : DEFAULT_TTL_MS;
+        this.requestTimeoutMs = typeof options.requestTimeoutMs === "number"
+            ? options.requestTimeoutMs
+            : DEFAULT_REQUEST_TIMEOUT_MS;
         this.fetchFn = options.fetchFn || globalThis.fetch;
         this.cachedData = null;
         this.lastFetchTime = 0;
+    }
+
+    /**
+     * Performs a fetch that aborts after the configured request timeout.
+     * Prevents a stalled provider from blocking cache refreshes indefinitely.
+     *
+     * @param {string} url - Provider endpoint.
+     * @returns {Promise<Response>} Provider response.
+     */
+    async fetchWithTimeout(url) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+        if (typeof timer.unref === "function") {
+            timer.unref();
+        }
+        try {
+            return await this.fetchFn(url, { signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**
@@ -137,7 +162,7 @@ export default class EmoteHelper {
     async fetchBttvGlobal() {
         if (!this.enableGlobalBTTV) return [];
         try {
-            const res = await this.fetchFn(BTTV_GLOBAL_URL);
+            const res = await this.fetchWithTimeout(BTTV_GLOBAL_URL);
             if (!res.ok) return [];
             const data = await res.json();
             if (!Array.isArray(data)) return [];
@@ -165,7 +190,7 @@ export default class EmoteHelper {
     async fetchFfzGlobal() {
         if (!this.enableGlobalFFZ) return [];
         try {
-            const res = await this.fetchFn(FFZ_GLOBAL_URL);
+            const res = await this.fetchWithTimeout(FFZ_GLOBAL_URL);
             if (!res.ok) return [];
             const data = await res.json();
             const defaultSets = Array.isArray(data?.default_sets) ? data.default_sets : [];
@@ -205,7 +230,7 @@ export default class EmoteHelper {
     async fetchBttvChannel(channelId) {
         if (!channelId) return [];
         try {
-            const res = await this.fetchFn(`${BTTV_CHANNEL_URL}${encodeURIComponent(channelId)}`);
+            const res = await this.fetchWithTimeout(`${BTTV_CHANNEL_URL}${encodeURIComponent(channelId)}`);
             if (!res.ok) return [];
             const data = await res.json();
             const combined = [
@@ -239,7 +264,7 @@ export default class EmoteHelper {
         try {
             const isNumeric = /^\d+$/.test(String(channelId));
             const baseUrl = isNumeric ? FFZ_ROOM_ID_URL : FFZ_ROOM_NAME_URL;
-            const res = await this.fetchFn(`${baseUrl}${encodeURIComponent(channelId)}`);
+            const res = await this.fetchWithTimeout(`${baseUrl}${encodeURIComponent(channelId)}`);
             if (!res.ok) return [];
             const data = await res.json();
             const sets = data?.sets || {};

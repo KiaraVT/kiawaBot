@@ -391,24 +391,41 @@ test("replaceEmotesInText - tokenizes and replaces allowed emotes safely", () =>
 });
 
 test("Security - !refreshemotes is broadcaster-only and ignored for other users", async () => {
-    const { messageHandler } = await import("../../Kiara_bot.js");
+    // Keep the OAuth listener from binding a port during the test run.
+    process.env.AUTO_START_AUTH_LISTENER = "false";
+    const { messageHandler, closeAuthListener } = await import("../../Kiara_bot.js");
 
-    // Non-broadcaster attempting !refreshemotes
-    await messageHandler({
-        chatter_user_id: "12345",
-        chatter_user_name: "viewer",
-        chatter_user_login: "viewer",
-        message: { text: "!refreshemotes" },
-        badges: [{ set_id: "vip", id: "1" }]
-    });
+    const notifications = [];
+    const notify = (chatMessage) => {
+        notifications.push(chatMessage);
+    };
 
-    // Broadcaster attempting !refreshemotes
-    await messageHandler({
-        chatter_user_id: "99999",
-        chatter_user_name: "broadcaster",
-        chatter_user_login: "broadcaster",
-        message: { text: "!refreshemotes" },
-        badges: [{ set_id: "broadcaster", id: "1" }]
-    });
+    try {
+        // Non-broadcaster attempting !refreshemotes
+        await messageHandler({
+            chatter_user_id: "12345",
+            chatter_user_name: "viewer",
+            chatter_user_login: "viewer",
+            message: { text: "!refreshemotes" },
+            badges: [{ set_id: "vip", id: "1" }]
+        }, { notify });
+
+        assert.equal(notifications.length, 0, "Viewers must not receive an emote refresh notification");
+
+        // Broadcaster attempting !refreshemotes
+        await messageHandler({
+            chatter_user_id: "99999",
+            chatter_user_name: "broadcaster",
+            chatter_user_login: "broadcaster",
+            message: { text: "!refreshemotes" },
+            badges: [{ set_id: "broadcaster", id: "1" }]
+        }, { notify });
+
+        assert.equal(notifications.length, 1, "The broadcaster must receive an emote refresh notification");
+        assert.ok(notifications[0].includes("Emotes"));
+    } finally {
+        await closeAuthListener();
+        delete process.env.AUTO_START_AUTH_LISTENER;
+    }
 });
 

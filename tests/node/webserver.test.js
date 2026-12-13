@@ -5,9 +5,42 @@ import path from "node:path";
 import os from "node:os";
 
 process.env.WEB_PORT = "18081";
-const { server, errorHandler } = await import("../../webserver/server.js");
+const { server, errorHandler, emoteHelper } = await import("../../webserver/server.js");
 
 const BASE_URL = "http://127.0.0.1:18081";
+
+// Stub provider calls so emote endpoint tests never depend on external network access.
+emoteHelper.fetchFn = async (url) => {
+    const urlString = String(url);
+    if (urlString.includes("api.betterttv.net")) {
+        return {
+            ok: true,
+            status: 200,
+            json: async () => [{ id: "bttv_1", code: "SourPls", animated: false }]
+        };
+    }
+    if (urlString.includes("api.frankerfacez.com")) {
+        return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+                default_sets: [3],
+                sets: {
+                    "3": {
+                        emoticons: [
+                            {
+                                id: 81792,
+                                name: "SoStylish",
+                                urls: { "1": "https://cdn.frankerfacez.com/emote/81792/1" }
+                            }
+                        ]
+                    }
+                }
+            })
+        };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+};
 
 test.after(async () => {
     if (server && typeof server.close === "function") {
@@ -206,6 +239,8 @@ test("Webserver - /api/emotes endpoint returns 200 and emote map structure", asy
     assert.ok(data.emotes !== undefined);
     assert.ok(Array.isArray(data.channels));
     assert.ok(typeof data.updatedAt === "string");
+    assert.ok(data.emotes["SourPls"]);
+    assert.ok(data.emotes["SoStylish"]);
 });
 
 test("Webserver - POST /api/emotes/refresh refreshes and returns 200", async () => {

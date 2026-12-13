@@ -1744,6 +1744,7 @@ function handleTimedCommandsInterval(options = {}) {
 }
 
 const DURATION_20_MINUTES_MS = 20 * 60 * 1000;
+const EMOTE_REFRESH_TIMEOUT_MS = 5000;
 
 //interval for timed chat commands that run automagically if chat activity has been recorded since last run
 let timedCommandsInterval = null;
@@ -1751,23 +1752,25 @@ if (isMainModule) {
     timedCommandsInterval = scheduleCompensatedInterval(handleTimedCommandsInterval, DURATION_20_MINUTES_MS);
 }
 // Trigger on-demand emote refresh and broadcast to all connected chat widgets
-async function handleEmotesRefresh() {
+async function handleEmotesRefresh(options = {}) {
+    const notify = options.notify || ((chatMessage) => postMessage(botID, chatMessage));
     const webPort = process.env.WEB_PORT || 8081;
     try {
         const res = await fetch(`http://127.0.0.1:${webPort}/api/emotes/refresh`, {
-            method: "POST"
+            method: "POST",
+            signal: AbortSignal.timeout(EMOTE_REFRESH_TIMEOUT_MS)
         });
         if (res.ok) {
             const data = await res.json();
             sendToAllChatWidgets({ kiawaAction: "Emotes_Refresh" });
-            postMessage(botID, `Emotes refreshed! Loaded ${data.count ?? 0} emotes.`);
+            notify(`Emotes refreshed! Loaded ${data.count ?? 0} emotes.`);
             return;
         }
     } catch (err) {
         console.error("[Emotes] Failed to refresh via webserver:", err?.message || err);
     }
     sendToAllChatWidgets({ kiawaAction: "Emotes_Refresh" });
-    postMessage(botID, "Emotes refresh signal sent to chat overlay.");
+    notify("Emotes refresh signal sent to chat overlay.");
 }
 
 //message handler
@@ -2222,7 +2225,7 @@ async function messageHandler(tags, options = {}) {
 
     if (command === "!refreshemotes" || command === "!reloademotes") {
         if (isbroadcaster === true) {
-            await handleEmotesRefresh();
+            await handleEmotesRefresh({ notify });
         }
         return;
     }
