@@ -16,7 +16,7 @@ from typing import NamedTuple
 DEFAULT_UPSTREAM_HOST = "raw.githubusercontent.com"
 DEFAULT_POLICY_ORG = "abuzucom"
 DEFAULT_PERSONAS_REPO = "agents-personas"
-PINNED_PERSONAS_REF = "1649e5c9710fd85d6cca12006e344af27a5404a6"
+PINNED_PERSONAS_REF = "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
 
 DEFAULT_PERSONAS_REF = PINNED_PERSONAS_REF
 
@@ -53,13 +53,13 @@ DOCUMENTS = (
         "docs/pr-quality-review.md",
         "agents-personas QUALITY.md",
         ("reviewers/euler/QUALITY.md",),
-        ("b12761bb1beec01de1e89e225069caf05dbf86353f7fe86bef4e36f5a8f2226d",),
+        ("e963f5cb340ec57b1ca00a85284f1b478167dc807d702935189934df34b05e35",),
     ),
     PolicyDocument(
         "docs/pr-security-review.md",
         "agents-personas AUDIT.md",
         ("reviewers/foucault/AUDIT.md",),
-        ("98c66b3f1cae20312164d124b25df135046e7ca3896f8804ce4cee0659782ad1",),
+        ("b3e28dda7934e6913e96c55f66673e31621ecb101c944ff8c539d3b0f931b7c9",),
     ),
     PolicyDocument(
         "docs/pr-time-review.md",

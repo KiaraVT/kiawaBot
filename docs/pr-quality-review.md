@@ -6,7 +6,7 @@ The PR quality reviewer applies the euler persona policy to pull requests. The r
 
 ## Pins
 
-- `agents-personas`: commit `1649e5c9710fd85d6cca12006e344af27a5404a6`, release `v1.0.0`.
+- `agents-personas`: commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`, release `v1.6.2`.
 - `euler-quality-review.yml`: the same commit, through the `uses:` pin.
 - `personas_ref`: the same commit, through the workflow input. The engine rejects a tag or a branch name.
 - `QUALITY.md`: `reviewers/euler/QUALITY.md` at the same commit.
@@ -22,6 +22,7 @@ The PR quality reviewer applies the euler persona policy to pull requests. The r
 - Path filter: `paths` excludes `CHANGELOG.md`, `README.md`, and `docs/**`. The `euler-scan-requested` label overrides that filter. The `stop-requested` label pauses the persona.
 - Prescan filter: `exclude_paths` holds `tests/**`. The deterministic prescan skips test files, which hold flagged patterns on purpose. The model still reviews them.
 - Check run: the engine publishes `euler / quality`. A BLOCK verdict fails the check. A NEEDS-HUMAN verdict warns and concludes neutral.
+- Failure comment: when the engine ends the review without a verdict, it posts one comment that carries the marker `persona-review-failed: euler / quality`. The check run stays failed, and the engine publishes no finding. The annotation job leaves that comment alone, because it matches the `persona-review: euler / quality` marker.
 - Reuse: the engine reuses an earlier failing check run that carries the same review key. A passing result always reruns the review.
 - Comment annotation (`annotate` job): runs when either persona produced a result, so one skipped persona does not cost the other persona its annotation. The job uses the pull request number from the resolve job, then runs `.github/actions/annotate-pr-review` to prepend a reference header pointing to `docs/pr-quality-review.md` on review comments matching marker `persona-review: euler / quality` or the heading `Euler quality review:`. Each annotation step runs for its own persona.
 
@@ -37,9 +38,9 @@ The engine treats the pull request title, description, and diff as untrusted tex
 
 ## Policy Provenance and Drift Detection
 
-This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `1649e5c9710fd85d6cca12006e344af27a5404a6`. Source file: [reviewers/euler/QUALITY.md](https://github.com/abuzucom/agents-personas/blob/1649e5c9710fd85d6cca12006e344af27a5404a6/reviewers/euler/QUALITY.md).
+This document incorporates the exact policy specification from [abuzucom/agents-personas](https://github.com/abuzucom/agents-personas) pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. Source file: [reviewers/euler/QUALITY.md](https://github.com/abuzucom/agents-personas/blob/9d9b9e719975ee42e0add010fb51ac068f5eeda8/reviewers/euler/QUALITY.md).
 
-Run `python scripts/check_policy_drift.py` to verify local policy integrity against the upstream SHA-256 digest (`b12761bb1beec01de1e89e225069caf05dbf86353f7fe86bef4e36f5a8f2226d`).
+Run `python scripts/check_policy_drift.py` to verify local policy integrity against the upstream SHA-256 digest (`e963f5cb340ec57b1ca00a85284f1b478167dc807d702935189934df34b05e35`).
 
 ## License
 
@@ -305,6 +306,7 @@ Check every class against the review unit. An absent pattern is neither a findin
 ### C3 Untested changes (Graded +script)
 - Flag new behavior or branches without an added or changed test.
 - Rate HIGH when the untested path mutates data or handles errors.
+- Rate HIGH when the untested path computes prices, billing amounts, or entitlements.
 
 ## 4a. Dependency Classes
 
