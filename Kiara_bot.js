@@ -1787,9 +1787,9 @@ export function getMessageSender(tags) {
  * @param {object} options Test-only injection seam for event-mode state, notifications, and quote data.
  * @returns {Promise<void>}
  */
-async function messageHandler(tags, options = {}) {
-            const notify = options.notify || ((chatMessage) => postMessage(botID, chatMessage));
+async function messageHandler(tags, options) {
             const commandOptions = options && typeof options === "object" ? options : {};
+            const notify = commandOptions.notify || ((chatMessage) => postMessage(botID, chatMessage));
             const activeQuoteData = commandOptions.quoteData ?? quoteData;
             const sendQuoteMessage = commandOptions.postMessage ?? postMessage;
             const user_id=tags["chatter_user_id"];
