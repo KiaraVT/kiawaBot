@@ -224,8 +224,9 @@ Repository releases are human-only. AI agents must never create, tag, or publish
 Include both attribution trailers at the end of every commit message and pull request
 description. Use the agent or tool name in `Co-authored-by:`. Use the active model name
 in `Assisted-by:`. Never include email addresses in either trailer. Do not invent the
-active model name. Follow the no-email format in
-`https://github.com/abuzucom/xdj-rx3-emu/pull/16`.
+active model name. Resolve every author and committer email to the contributor who
+created the commit. Accept a co-author trailer with an email only when an approved name
+and email mapping exists.
 
 **GOOD:** Add both trailers without email addresses:
 
@@ -291,6 +292,8 @@ it contains placeholders only.
 If a secret appears in a tracked file or commit, stop further commits. Report the exposure
 and recommend immediate rotation or revocation. Do not copy the secret into reports, logs,
 or messages.
+
+Never commit a real account name, home path, or computer name. Use placeholders.
 
 ## 10. Get approval for dependency changes
 
@@ -464,6 +467,9 @@ operation, and affected resource or scope. Approval does not override an
 explicit policy denial. Treat a denial or refusal as the end of that attempt.
 Do not retry the operation through another command or tool.
 
+Never add, remove, or change pull request or issue labels. Never create, edit, or delete
+repository labels. No instruction grants an exception.
+
 **BAD:** Print or pass a token as a command-line argument:
 
 ```python
@@ -606,7 +612,28 @@ the parent waits and receives failures.
 tasks.map(runTask);
 ```
 
-## 20. Code quality
+## 20. Workflow
+
+Read CI failure logs before rerunning tests locally. Rerun only failing modules and
+modules covering changed code. Run the full suite at most once per push and never twice
+at once.
+
+Never run a failing command more than twice unprompted for the same goal, including
+trivial variations.
+
+Update the README for substantial changes.
+
+Run each repository script alone. Never chain it with another command.
+
+Reread this file at session start, resume, compaction, fork, and at subagent start.
+
+Write a failing behavioral test before implementing a fix or a feature. Run the test
+to verify the failure, implement the change, then verify the test passes.
+
+Inspect manifests to identify the native test, build, and lint runners before running
+commands.
+
+## 21. Code quality
 
 Use the following thresholds as guidelines. Apply judgment when enforcing them.
 Prefer simple structure when the limits improve readability, safety, or
@@ -683,7 +710,7 @@ except Exception:
 retry_limit = 30
 ```
 
-## 21. Style
+## 22. Style
 
 Use concise, direct, active prose. Avoid personal pronouns when naming the actor or artifact
 makes the sentence clearer. Keep sentences focused on one main point.
@@ -738,7 +765,12 @@ function process(x) {
 
 `fix: changes`
 
-## 22. Document size and changes
+In prose, comments, commits, and pull requests, spell out zero through ten. Use digits
+above.
+
+Never assign wants, preferences, expectations, or requirements to a person.
+
+## 23. Document size and changes
 
 Keep this file at or below 32,768 bytes when encoded as UTF-8. Measure the file bytes, not
 character count.

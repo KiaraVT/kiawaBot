@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Extended `AGENTS.md` with a workflow section, commit attribution requirements, a label-change prohibition, and prose style guidance adopted from `abuzucom/agents` and `abuzucom/portableops`.
+
 ### Changed
 - Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.
 - Refreshed the embedded `QUALITY.md` and `AUDIT.md` policy text to match the `agents-personas` `v1.6.2` release, and updated the policy drift digests for both files. The `generay`, `adorno`, and `havel` policy files did not change upstream.
