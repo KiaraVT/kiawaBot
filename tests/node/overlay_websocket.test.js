@@ -1106,7 +1106,7 @@ function hideComputedTransitionDuration(window, element) {
 
 /**
  * Asserts one fallback timer was scheduled at or after the resolved exit duration.
- * The page adds its own cushion, so this pins the resolved floor and a loose ceiling
+ * The page adds its own cushion, so this pins the resolved floor and a close ceiling
  * instead of the internal margin.
  * @param {number[]} delays
  * @param {number} resolvedDurationMs
@@ -1119,7 +1119,7 @@ function assertFallbackDelay(delays, resolvedDurationMs) {
         `the fallback waits the resolved ${resolvedDurationMs} ms, not a shorter source`
     );
     assert.ok(
-        delays[0] < resolvedDurationMs + 1000,
+        delays[0] < resolvedDurationMs + 250,
         `the fallback does not wait far past the resolved ${resolvedDurationMs} ms`
     );
 }
@@ -1584,7 +1584,8 @@ test("the reduced motion rule targets the duration container and stops the motio
             page.dom.window.handleMessageDelete({ message_id: messageID });
         });
 
-        assertFallbackDelay(delays, 0);
+        // The zero branch skips the margin, so the exact value is meaningful here.
+        assert.deepEqual(delays, [0], "the resolved exit duration is zero, not the baseline");
         await waitFor(() => !message.isConnected, "the message to be removed without motion");
     } finally {
         await closeOverlayPage(page);
