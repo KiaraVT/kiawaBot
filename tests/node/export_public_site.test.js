@@ -13,7 +13,9 @@ import {
     SNAPSHOT_VERSION,
     assertSnapshotFits,
     buildPublicSnapshot,
-    main
+    main,
+    serializeSnapshot,
+    writeSnapshot
 } from "../../scripts/export_public_site.mjs";
 
 const GENERATED_AT = new Date("2026-12-13T00:00:00.000Z");
@@ -130,7 +132,7 @@ test("rejects an invalid generatedAt date", () => {
     );
 });
 
-test("accepts a snapshot at the publish caps and rejects an oversized one", () => {
+test("a snapshot at the publish caps fits the ceiling", () => {
     const quotes = [];
     for (let id = 1; id <= MAX_QUOTES; id += 1) {
         quotes.push(quote(id, "a".repeat(MAX_QUOTE_TEXT_LENGTH), "b".repeat(MAX_NAME_LENGTH)));
@@ -138,12 +140,17 @@ test("accepts a snapshot at the publish caps and rejects an oversized one", () =
     const snapshot = snapshotOf(quotesStore(...quotes), {});
     assert.equal(snapshot.quotes.length, MAX_QUOTES);
     assert.doesNotThrow(() => assertSnapshotFits(snapshot));
+});
 
-    const padded = {
-        ...snapshot,
-        quotes: snapshot.quotes.map((entry) => ({ ...entry, text: entry.text.repeat(2) }))
-    };
-    assert.throws(() => assertSnapshotFits(padded), /limit/);
+test("the ceiling is inclusive and one byte more is rejected", () => {
+    const snapshot = snapshotOf(quotesStore(quote(1, "body")), {});
+    const base = Buffer.byteLength(serializeSnapshot(snapshot));
+    snapshot.quotes[0].text += "a".repeat(MAX_SNAPSHOT_BYTES - base);
+    assert.equal(Buffer.byteLength(serializeSnapshot(snapshot)), MAX_SNAPSHOT_BYTES);
+    assert.doesNotThrow(() => assertSnapshotFits(snapshot));
+
+    snapshot.quotes[0].text += "a";
+    assert.throws(() => assertSnapshotFits(snapshot), /limit/);
 });
 
 test("limits match the shared schema", () => {
@@ -241,6 +248,47 @@ function createWorkspace() {
     fs.writeFileSync(path.join(root, "data", "streaks.json"), JSON.stringify(streaksStore({})));
     return root;
 }
+
+function createSaturatedWorkspace() {
+    const root = createWorkspace();
+    const quotes = [];
+    for (let id = 1; id <= MAX_QUOTES; id += 1) {
+        quotes.push(quote(id, "a".repeat(MAX_QUOTE_TEXT_LENGTH), "b".repeat(MAX_NAME_LENGTH)));
+    }
+    fs.writeFileSync(path.join(root, "data", "quotes.json"), JSON.stringify(quotesStore(...quotes)));
+    return root;
+}
+
+test("main refuses an oversized snapshot and writes a fitting one", () => {
+    const root = createWorkspace();
+    try {
+        const target = path.join(root, "site", "data", "public.json");
+        const snapshot = snapshotOf(quotesStore(quote(1, "body")), {});
+        writeSnapshot(snapshot, target);
+        assert.ok(fs.statSync(target).size > 0);
+
+        const oversized = structuredClone(snapshot);
+        const base = Buffer.byteLength(serializeSnapshot(oversized));
+        oversized.quotes[0].text += "a".repeat(MAX_SNAPSHOT_BYTES - base + 1);
+        assert.throws(() => writeSnapshot(oversized, target), /limit/);
+        assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), snapshot);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("main exports a snapshot at the publish caps", () => {
+    const root = createSaturatedWorkspace();
+    try {
+        const exitCode = main(["--root", root, "--out", "site/data/public.json"]);
+        assert.equal(exitCode, 0);
+        const written = fs.statSync(path.join(root, "site", "data", "public.json"));
+        assert.ok(written.size <= MAX_SNAPSHOT_BYTES, `${written.size} bytes`);
+        assert.ok(written.size > MAX_SNAPSHOT_BYTES / 2, `${written.size} bytes must be saturated`);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
 
 test("main writes the snapshot and creates the output directory", () => {
     const root = createWorkspace();

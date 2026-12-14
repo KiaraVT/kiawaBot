@@ -11,6 +11,7 @@ export default [
                 clearTimeout: "readonly",
                 setInterval: "readonly",
                 setImmediate: "readonly",
+                structuredClone: "readonly",
                 clearInterval: "readonly",
                 Buffer: "readonly",
                 URL: "readonly",

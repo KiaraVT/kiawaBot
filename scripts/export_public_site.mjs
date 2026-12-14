@@ -224,6 +224,17 @@ function parseArguments(argv) {
 }
 
 /**
+ * Refuse an oversized snapshot, then write it atomically.
+ * @param {object} snapshot
+ * @param {string} outputPath
+ */
+export function writeSnapshot(snapshot, outputPath) {
+    assertSnapshotFits(snapshot);
+    fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+    writeJsonFileAtomicSync(outputPath, snapshot, { spaces: 2, EOL: "\n" });
+}
+
+/**
  * Export the public snapshot.
  * @param {string[]} argv
  * @returns {number} process exit code
@@ -241,10 +252,7 @@ export function main(argv = []) {
             quotes: readJsonStore(quotesPath, "quotes"),
             streaks: readJsonStore(streaksPath, "streak")
         });
-        assertSnapshotFits(snapshot);
-
-        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-        writeJsonFileAtomicSync(outputPath, snapshot, { spaces: 2, EOL: "\n" });
+        writeSnapshot(snapshot, outputPath);
         console.log(
             `Wrote ${snapshot.quotes.length} quotes and ` +
                 `${snapshot.stats.streaks.trackedViewers} streak viewers to ${outputPath}`
