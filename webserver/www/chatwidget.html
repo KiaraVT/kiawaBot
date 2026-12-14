@@ -207,7 +207,8 @@
           }
         }
         
-        new ChatBotConnectionManager(`ws://${location.hostname}:8080`, event => {
+        // The dashboard replaces the port placeholder when it serves this page.
+        new ChatBotConnectionManager(`ws://${location.hostname}:__OVERLAY_PORT__`, event => {
           /** @type {({kiawaAction: string, [key: string]: any})} */
           const data = JSON.parse(event.data) ; // Parse the JSON string
           if (data.kiawaAction ==="Message_Delete"){

@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { readFile } from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { WebSocket } from "ws";
+
+import { DEFAULT_OVERLAY_PORT, OVERLAY_PORT_PLACEHOLDER } from "../../webserver/ports.js";
 
 import {
     ensureWebSocketServer,
@@ -646,6 +649,62 @@ test("allowlist entries are trimmed, deduplicated by form, and matched canonical
     }
 });
 
+test("an unparseable allowlist entry survives into the log and matches nothing else", async () => {
+    const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
+    // Neither of these is a parsable URL; both must be kept verbatim so the typo stays visible.
+    process.env.OVERLAY_ALLOWED_ORIGINS = "gw.example, http://a b";
+    const infos = [];
+    const originalInfo = console.info;
+    console.info = (...args) => infos.push(args.join(" "));
+
+    try {
+        await restartServer();
+        const allowlistLine = infos.find((line) => line.includes("Overlay origin allowlist"));
+        assert.ok(allowlistLine, "the allowlist is logged at startup");
+        assert.ok(allowlistLine.includes("gw.example"), "the unparseable entry is kept, not swallowed");
+        assert.ok(allowlistLine.includes("http://a b"), "the unparseable entry with a space is kept");
+
+        // A well-formed origin is not silently matched by the typo.
+        await expectRejectedOrigin("https://gw.example");
+    } finally {
+        console.info = originalInfo;
+        if (previousOrigins === undefined) {
+            delete process.env.OVERLAY_ALLOWED_ORIGINS;
+        } else {
+            process.env.OVERLAY_ALLOWED_ORIGINS = previousOrigins;
+        }
+        await restartServer();
+    }
+});
+
+test("a plain HTTP request to the overlay port answers 426 and an upgrade still works", async () => {
+    await resetRegistry();
+    const response = await new Promise((resolve, reject) => {
+        http.get({ host: "127.0.0.1", port: overlayPort, path: "/" }, resolve).on("error", reject);
+    });
+    const body = await new Promise((resolve, reject) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => {
+            text += chunk;
+        });
+        response.on("end", () => resolve(text));
+        response.on("error", reject);
+    });
+
+    assert.equal(response.statusCode, 426, "a plain request is told to upgrade");
+    assert.match(body, /only accepts WebSocket upgrades/i, "the body states the requirement");
+
+    const client = await connectClient();
+    try {
+        const messages = collectMessages(client);
+        sendToAllChatWidgets({ kiawaAction: "Message", message: "after 426" });
+        await waitFor(() => messages.length === 1, "an upgrade to succeed after the plain request");
+    } finally {
+        await closeClient(client);
+    }
+});
+
 test("connections beyond the client cap are rejected without disturbing the rest", async () => {
     await restartServer({ maxClients: 2 });
 
@@ -857,9 +916,15 @@ test("a chat message reaches a rendered overlay page", async () => {
     resetBadgeCache();
     setBadgeFetchDefaults({ channel: async () => [], global: async () => [] });
 
-    // The page builds this itself from location and the dashboard port.
+    // The page builds this itself from location and the injected overlay port.
     const requestedUrls = [];
-    const page = await readFile(CHATWIDGET_PATH, "utf8");
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    assert.ok(
+        template.includes(OVERLAY_PORT_PLACEHOLDER),
+        "the page leaves the port to the dashboard instead of hardcoding it"
+    );
+    // The dashboard does the same substitution when it serves this page.
+    const page = template.replaceAll(OVERLAY_PORT_PLACEHOLDER, String(DEFAULT_OVERLAY_PORT));
     const dom = new JSDOM(page, {
         runScripts: "dangerously",
         url: `http://127.0.0.1:${overlayPort}/chatwidget`,
@@ -879,8 +944,8 @@ test("a chat message reaches a rendered overlay page", async () => {
         await waitForClientCount(1);
         assert.equal(
             new URL(requestedUrls[0]).origin,
-            "ws://127.0.0.1:8080",
-            "the page connects to its own host on the dashboard port"
+            `ws://127.0.0.1:${DEFAULT_OVERLAY_PORT}`,
+            "the page connects to its own host on the overlay port"
         );
         await messageHandler({
             chatter_user_id: "synthetic-chatter",

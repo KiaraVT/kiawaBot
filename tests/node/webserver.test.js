@@ -32,6 +32,18 @@ test("Webserver - chatwidget endpoint returns 200 and text/html", async () => {
     assert.ok(text.length > 0);
 });
 
+test("Webserver - chatwidget endpoint fills in the overlay port", async () => {
+    const { DEFAULT_OVERLAY_PORT, OVERLAY_PORT_PLACEHOLDER } = await import("../../webserver/ports.js");
+    const res = await fetch(`${BASE_URL}/chatwidget`);
+    const text = await res.text();
+
+    assert.ok(!text.includes(OVERLAY_PORT_PLACEHOLDER), "no placeholder reaches the browser");
+    assert.ok(
+        text.includes(`ws://\${location.hostname}:${DEFAULT_OVERLAY_PORT}\``),
+        "the served page dials the overlay port"
+    );
+});
+
 test("Webserver - JSON API endpoints return 200 and application/json", async () => {
     const endpoints = ["/api/streaks", "/api/quotes", "/api/commands", "/api/incentives"];
     for (const ep of endpoints) {

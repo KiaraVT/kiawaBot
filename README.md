@@ -57,7 +57,7 @@ Runs an Express 5 web service on port `8081` (configurable via `WEB_PORT`):
 ### 4. OBS Chat Overlay (`webserver/www/chatwidget.html`)
 A browser overlay client that connects to the bot WebSocket server, rendering Twitch emotes, subscriber badges, and chatter messages in real time. Any number of overlays can connect at once. Each browser source holds its own connection to the shared feed.
 
-The overlay WebSocket server listens on port `8080` on every interface and accepts up to 64 clients. Upgrades pass an Origin allowlist: the dashboard origins on `127.0.0.1`, `localhost`, and `[::1]` for the dashboard port, plus the literal `null` origin that local file sources and sandboxed iframes send. Any other origin is answered with `403 Forbidden`, and the refused origin is logged. Set `OVERLAY_ALLOWED_ORIGINS` to a comma separated list to replace that list. The literal value `*` disables the check and accepts every origin, and an empty value rejects every browser page. A client that sends no Origin header, such as a script, is accepted, so the allowlist constrains browser pages rather than authenticating clients. Clients that stop answering a 30 second heartbeat ping, or let their send buffer pass 8 MiB, are disconnected. A client refused at the cap is terminated if it does not finish the close handshake.
+The overlay WebSocket server listens on port `8080` on every interface and accepts up to 64 clients. Both ports live in `webserver/ports.js`, and the dashboard fills the overlay port into the page as it serves it, so the page always dials the port the listener uses. Serve the page from the dashboard rather than opening `webserver/www/chatwidget.html` as a file, because the file itself carries a port placeholder. Upgrades pass an Origin allowlist: the dashboard origins on `127.0.0.1`, `localhost`, and `[::1]` for the dashboard port, plus the literal `null` origin that local file sources and sandboxed iframes send. Any other origin is answered with `403 Forbidden`, and the refused origin is logged. Set `OVERLAY_ALLOWED_ORIGINS` to a comma separated list to replace that list. The literal value `*` disables the check and accepts every origin, and an empty value rejects every browser page. A client that sends no Origin header, such as a script, is accepted, so the allowlist constrains browser pages rather than authenticating clients. Clients that stop answering a 30 second heartbeat ping, or let their send buffer pass 8 MiB, are disconnected. A client refused at the cap is terminated if it does not finish the close handshake. A plain HTTP request to the overlay port is answered with `426 Upgrade Required`.
 
 ---
 
@@ -133,6 +133,7 @@ To display the chat widget in OBS Studio:
    ```
    http://127.0.0.1:8081/chatwidget
    ```
+   The dashboard fills the overlay port into the page. Opening the HTML file directly leaves the placeholder unsubstituted and the socket dead.
 4. Set the recommended dimensions (e.g., Width: `450`, Height: `700`).
 5. Check **Shutdown source when not visible** and click **OK**.
 
