@@ -1511,8 +1511,9 @@ function rememberRejectedOrigin(origin, entry) {
  * Warns about a refused origin once per interval instead of once per attempt.
  * A refused upgrade is cheap to retry, so an unbounded warning per attempt grows the log at the caller's rate.
  * @param {string} origin
+ * @param {number} intervalMs
  */
-function logRejectedOrigin(origin) {
+function logRejectedOrigin(origin, intervalMs) {
     const text = truncateOrigin(origin);
     const now = Date.now();
     const previous = rejectedOriginLog.get(text);
@@ -1521,7 +1522,7 @@ function logRejectedOrigin(origin) {
         console.warn(`[WebSocket] Rejected upgrade from origin ${text}`);
         return;
     }
-    if (now - previous.lastLoggedAt < OVERLAY_ORIGIN_LOG_INTERVAL_MS) {
+    if (now - previous.lastLoggedAt < intervalMs) {
         previous.suppressed += 1;
         return;
     }
@@ -1657,6 +1658,7 @@ function sweepStaleChatWidgets() {
  *     maxBufferedBytes?: number,
  *     rejectCloseTimeoutMs?: number,
  *     rejectUpgradeTimeoutMs?: number,
+ *     originLogIntervalMs?: number,
  *     exitOnServerError?: boolean
  * }} [options]
  * @returns {import("node:http").Server}
@@ -1671,6 +1673,7 @@ function ensureWebSocketServer(options = {}) {
         const maxBufferedBytes = options.maxBufferedBytes ?? OVERLAY_MAX_BUFFERED_BYTES;
         const rejectCloseTimeoutMs = options.rejectCloseTimeoutMs ?? OVERLAY_REJECT_CLOSE_TIMEOUT_MS;
         const rejectUpgradeTimeoutMs = options.rejectUpgradeTimeoutMs ?? OVERLAY_REJECT_UPGRADE_TIMEOUT_MS;
+        const originLogIntervalMs = options.originLogIntervalMs ?? OVERLAY_ORIGIN_LOG_INTERVAL_MS;
         const exitOnServerError = options.exitOnServerError ?? isMainModule;
 
         if (allowedOrigins.includes('*')) {
@@ -1693,7 +1696,7 @@ function ensureWebSocketServer(options = {}) {
             const origin = request.headers.origin;
             if (!isOriginAllowed(origin, allowedOrigins)) {
                 // The browser only shows a blank widget, so name the origin an operator must allowlist.
-                logRejectedOrigin(origin);
+                logRejectedOrigin(origin, originLogIntervalMs);
                 rejectUpgrade(tcpSocket, 'Origin not allowed', rejectUpgradeTimeoutMs);
                 return;
             }

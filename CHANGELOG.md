@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `ws` from 8.23.0 to 8.23.1. The release rejects an invalid `Sec-WebSocket-Version` header and a non-decimal `windowBits` value, and it no longer masks a `SharedArrayBuffer` in place. The `ws` override moves to the same version.
 - Bumped ESLint from 10.15.0 to 10.16.0 and `@eslint/config-array` from 0.23.6 to 0.23.7. The release adds editor suggestions to three rules and fixes rule behavior in several others. It changes no lint result in this repository.
 - Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
+- Added `jsdom` 31.3.0 as a devDependency so the overlay test can render `webserver/www/chatwidget.html` and assert that a chat message reaches the page.
 
 ### Fixed
 - Allowed any number of overlay clients to share the chat feed at once. The overlay WebSocket server now tracks every connected browser source, removes a client when its socket closes or errors, and drops clients that stop answering a 30 second heartbeat ping. A socket error now terminates the client instead of leaving it unmanaged, and a closed server is rebuilt with a fresh heartbeat on the next start. The server caps concurrent clients at 64, caps a client frame at 4 KiB, and disconnects a client whose send buffer passes 8 MiB. A bind failure now exits non-zero so the supervisor restarts the bot.

@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { readFile } from "node:fs/promises";
 import net from "node:net";
 import test from "node:test";
+import { JSDOM } from "jsdom";
 import { WebSocket } from "ws";
 
 import {
     ensureWebSocketServer,
+    messageHandler,
     rejectChatWidget,
+    resetBadgeCache,
     resetRejectedOriginLog,
     sendToAllChatWidgets,
+    setBadgeFetchDefaults,
     sweepStaleChatWidgets,
     websockets
 } from "../../Kiara_bot.js";
@@ -20,6 +25,8 @@ const SLOW_BUFFER_BYTES = 8 * 1024 * 1024 + 1;
 const OVERSIZED_FRAME_BYTES = 5000;
 const LOOPBACK_ORIGIN = "http://127.0.0.1:8081";
 const OVERRIDE_ORIGIN = "http://overlay.test:9000";
+const REFUSED_ORIGIN = "https://evil.example";
+const CHATWIDGET_PATH = new URL("../../webserver/www/chatwidget.html", import.meta.url);
 
 const openClients = new Set();
 let server = ensureWebSocketServer({ port: 0, exitOnServerError: false });
@@ -43,6 +50,15 @@ async function waitFor(predicate, description) {
         }
         await new Promise((resolve) => setTimeout(resolve, WAIT_INTERVAL_MS));
     }
+}
+
+/**
+ * Waits two timer turns, which is enough for a pending 0 ms timer to have fired.
+ * A fixed sleep is not synchronization; two ordered timers are.
+ */
+async function nextTimers() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /**
@@ -293,12 +309,13 @@ test("a client socket error drops only that client", async () => {
 
 test("the heartbeat sweep drops a client only after two missed pings", async () => {
     await resetRegistry();
-    const responsiveClient = await connectClient();
+    // The stalled client is registered first, so it sits mid-registry when it is dropped.
     const stalledClient = await connectClient();
+    const responsiveClient = await connectClient();
     await waitForClientCount(2);
 
-    const responsiveServerSocket = websockets[websockets.length - 2];
-    const stalledServerSocket = websockets[websockets.length - 1];
+    const stalledServerSocket = websockets[websockets.length - 2];
+    const responsiveServerSocket = websockets[websockets.length - 1];
 
     try {
         const responsiveMessages = collectMessages(responsiveClient);
@@ -310,12 +327,18 @@ test("the heartbeat sweep drops a client only after two missed pings", async () 
             websockets.includes(stalledServerSocket),
             "one unanswered ping does not drop the client"
         );
+        assert.equal(stalledServerSocket.isAlive, false, "the stalled client is marked");
         await waitFor(
             () => responsiveServerSocket.isAlive === true,
             "the live client to answer the first ping"
         );
 
         sweepStaleChatWidgets();
+        assert.equal(
+            responsiveServerSocket.isAlive,
+            false,
+            "the client after the dropped one is still pinged in the same sweep"
+        );
         await waitFor(
             () => !websockets.includes(stalledServerSocket),
             "the stalled client to leave the registry after the second sweep"
@@ -334,6 +357,26 @@ test("the heartbeat sweep drops a client only after two missed pings", async () 
     } finally {
         await closeClient(responsiveClient);
         await closeClient(stalledClient);
+    }
+});
+
+test("the configured heartbeat interval fires without a manual sweep", async () => {
+    await restartServer({ heartbeatIntervalMs: 20 });
+
+    try {
+        // No Origin header and no pong answers: the raw socket cannot keep the connection alive.
+        const silentSocket = await rawUpgrade(null);
+        // Reading lets the FIN be processed, so the close is observable.
+        silentSocket.resume();
+        const closed = once(silentSocket, "close");
+        await waitForClientCount(1);
+        await waitFor(
+            () => websockets.length === 0,
+            "the interval sweep to drop the silent client"
+        );
+        await closed;
+    } finally {
+        await restartServer();
     }
 });
 
@@ -382,23 +425,67 @@ test("a refused-origin socket that never closes is destroyed", async () => {
 
 test("repeated refusals of the same origin log once", async () => {
     resetRejectedOriginLog();
+    await restartServer({ originLogIntervalMs: 20 });
     const warnings = [];
     const originalWarn = console.warn;
     console.warn = (...args) => warnings.push(args.join(" "));
+    const refusals = () => warnings.filter((warning) => warning.includes(REFUSED_ORIGIN));
+    const refuse = async () => {
+        const socket = await rawUpgrade(REFUSED_ORIGIN);
+        await once(socket, "data");
+        socket.destroy();
+    };
     try {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-            const socket = await rawUpgrade("https://evil.example");
-            await once(socket, "data");
-            socket.destroy();
+        await refuse();
+        await refuse();
+        await refuse();
+        assert.equal(refusals().length, 1, "one origin warns once inside the interval");
+
+        const intervalStart = Date.now();
+        await waitFor(
+            () => Date.now() - intervalStart >= 30,
+            "the warning interval to pass"
+        );
+
+        await refuse();
+        assert.equal(refusals().length, 2, "a refusal after the interval logs again");
+        assert.match(refusals()[1], /repeated 3 more times/, "the repeats are counted");
+
+        await refuse();
+        assert.equal(refusals().length, 2, "the counter starts over after reporting");
+    } finally {
+        console.warn = originalWarn;
+        await restartServer();
+    }
+});
+
+test("the refused-origin table evicts the oldest entry at the cap", async () => {
+    resetRejectedOriginLog();
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
+    const firstOrigin = "https://origin-0.test";
+    const refusals = () => warnings.filter((warning) => warning.includes(firstOrigin));
+    const refuse = async (origin) => {
+        const socket = await rawUpgrade(origin);
+        await once(socket, "data");
+        socket.destroy();
+    };
+    try {
+        for (let index = 0; index < 129; index += 1) {
+            await refuse(`https://origin-${index}.test`);
         }
+        assert.equal(refusals().length, 1, "the first origin warned on sight");
+
+        await refuse(firstOrigin);
+        assert.equal(
+            refusals().length,
+            2,
+            "the evicted origin warns again instead of staying suppressed"
+        );
     } finally {
         console.warn = originalWarn;
     }
-    assert.equal(
-        warnings.filter((warning) => warning.includes("https://evil.example")).length,
-        1,
-        "one origin warns once per interval"
-    );
 });
 
 test("an overlong refused origin is truncated in the log", async () => {
@@ -451,6 +538,25 @@ test("the origin allowlist environment override replaces the defaults", async ()
     }
 });
 
+test("the allowedOrigins option narrows the allowlist for that server", async () => {
+    await restartServer({ allowedOrigins: ["http://options.test:4444"] });
+
+    try {
+        const client = await connectClient({ origin: "http://options.test:4444" });
+        try {
+            const messages = collectMessages(client);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "option origin" });
+            await waitFor(() => messages.length === 1, "the option origin to receive the broadcast");
+        } finally {
+            await closeClient(client);
+        }
+
+        await expectRejectedOrigin(LOOPBACK_ORIGIN);
+    } finally {
+        await restartServer();
+    }
+});
+
 test("an empty allowlist environment variable rejects every browser origin", async () => {
     const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
     process.env.OVERLAY_ALLOWED_ORIGINS = "";
@@ -468,7 +574,7 @@ test("an empty allowlist environment variable rejects every browser origin", asy
     }
 });
 
-test("the wildcard allowlist logs a warning naming what it gives up", async () => {
+test("the wildcard allowlist accepts an unlisted origin and says so", async () => {
     const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
     process.env.OVERLAY_ALLOWED_ORIGINS = "*";
     const warnings = [];
@@ -484,6 +590,19 @@ test("the wildcard allowlist logs a warning naming what it gives up", async () =
             warnings.some((warning) => warning.includes("accepts every origin")),
             "the wildcard is called out at startup"
         );
+
+        const wildcardClient = await connectClient({ origin: "https://wildcard.test" });
+        try {
+            const messages = collectMessages(wildcardClient);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "wildcard" });
+            await waitFor(
+                () => messages.length === 1,
+                "the unlisted origin to receive the broadcast under the wildcard"
+            );
+            assert.equal(messages[0].message, "wildcard");
+        } finally {
+            await closeClient(wildcardClient);
+        }
     } finally {
         console.warn = originalWarn;
         if (previousOrigins === undefined) {
@@ -612,7 +731,7 @@ test("a refused client that ignores the close handshake is terminated", async ()
     };
 
     rejectChatWidget(refused, 0);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTimers();
 
     assert.equal(terminated, true, "a stalled rejection is terminated");
 });
@@ -629,8 +748,8 @@ test("a refused client that completes the close handshake is left alone", async 
         terminated = true;
     };
 
-    rejectChatWidget(refused, 1000);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    rejectChatWidget(refused, 0);
+    await nextTimers();
 
     assert.equal(terminated, false, "a prompt rejection is not terminated");
 });
@@ -651,6 +770,26 @@ test("an oversized client frame closes the connection", async () => {
         await waitForClientCount(0);
     } finally {
         await closeClient(client);
+    }
+});
+
+test("the maxPayload option can be lowered below the default", async () => {
+    await restartServer({ maxPayload: 3 * 1024 });
+    const client = await connectClient();
+    client.on("error", () => {});
+    let closeCode = null;
+    client.on("close", (code) => {
+        closeCode = code;
+    });
+
+    try {
+        client.send("x".repeat(OVERSIZED_FRAME_BYTES));
+        await waitFor(() => closeCode !== null, "the frame above the lower cap to close");
+        assert.equal(closeCode, 1009, "the option cap closes with message-too-big");
+        await waitForClientCount(0);
+    } finally {
+        await closeClient(client);
+        await restartServer();
     }
 });
 
@@ -683,6 +822,94 @@ test("a client that stops draining is terminated on the next broadcast", async (
     } finally {
         await closeClient(survivorClient);
         await closeClient(slowClient);
+    }
+});
+
+test("the maxBufferedBytes option lands on each new connection", async () => {
+    await restartServer({ maxBufferedBytes: 1 });
+    const client = await connectClient();
+    const serverSocket = websockets[websockets.length - 1];
+
+    try {
+        assert.equal(
+            serverSocket.maxBufferedBytes,
+            1,
+            "the option is stored on the connection, not the module"
+        );
+        // The default 8 MiB would keep this client on two bytes of buffer.
+        Object.defineProperty(serverSocket, "bufferedAmount", {
+            value: 2,
+            configurable: true
+        });
+        sendToAllChatWidgets({ kiawaAction: "Message", message: "over the option limit" });
+        await waitFor(
+            () => !websockets.includes(serverSocket),
+            "the low option threshold to drop the client"
+        );
+    } finally {
+        await closeClient(client);
+        await restartServer();
+    }
+});
+
+test("a chat message reaches a rendered overlay page", async () => {
+    await resetRegistry();
+    resetBadgeCache();
+    setBadgeFetchDefaults({ channel: async () => [], global: async () => [] });
+
+    const page = await readFile(CHATWIDGET_PATH, "utf8");
+    const dom = new JSDOM(page, {
+        runScripts: "dangerously",
+        url: `http://127.0.0.1:${overlayPort}/chatwidget`,
+        beforeParse(window) {
+            // The page hardcodes port 8080, so point its socket at this test's server.
+            window.WebSocket = class extends WebSocket {
+                constructor() {
+                    super(`ws://127.0.0.1:${overlayPort}`);
+                }
+            };
+            window.console = { log() {}, error: console.error, warn: console.warn };
+        }
+    });
+
+    try {
+        await waitForClientCount(1);
+        await messageHandler({
+            chatter_user_id: "synthetic-chatter",
+            chatter_user_name: "synthetic-chatter",
+            chatter_user_login: "kiawa_bot",
+            color: null,
+            message_id: "synthetic-message",
+            message: {
+                text: "hello overlay",
+                fragments: [{ type: "text", text: "hello overlay" }]
+            },
+            badges: []
+        }, { notify: async () => {} });
+
+        const document = dom.window.document;
+        await waitFor(
+            () => document.querySelectorAll(".chat-message-body").length === 1,
+            "the page to render the message"
+        );
+        assert.equal(
+            document.querySelector(".chat-message-body").textContent,
+            "hello overlay",
+            "the message text is rendered"
+        );
+        assert.equal(
+            document.querySelector(".chat-message-username").textContent,
+            "synthetic-chatter:",
+            "the chatter name is rendered"
+        );
+    } finally {
+        for (const connection of [...websockets]) {
+            connection.close();
+        }
+        dom.window.close();
+        setBadgeFetchDefaults();
+        resetBadgeCache();
+        await waitForClientCount(0);
     }
 });
 
