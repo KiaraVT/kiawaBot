@@ -129,16 +129,10 @@ footer {
 }
 
 h1 {
-    margin: 0 0 1rem;
+    margin: 0;
     font-size: clamp(1.9rem, 5vw, 3rem);
     line-height: 1.15;
     max-width: 22ch;
-}
-
-.lede {
-    margin: 0;
-    max-width: 55ch;
-    color: var(--ink-muted);
 }
 
 section {
