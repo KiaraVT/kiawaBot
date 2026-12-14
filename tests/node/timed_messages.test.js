@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DateTime } from "luxon";
 
 import {
     DEFAULT_ACTIVITY_WINDOW_MINUTES,
@@ -30,11 +31,13 @@ process.env.COMMAND_LIST_PATH = COMMAND_FILE;
 const kiaraBot = await import("../../Kiara_bot.js");
 
 /**
- * Build deterministic timer fakes and a controllable clock.
+ * Build deterministic timer fakes, a controllable monotonic clock, and a wall
+ * clock that advances in step with it.
  *
- * @returns {{clock: {value: number}, setTimeoutFn: Function, clearTimeoutFn: Function, advance: Function, pending: Function}}
+ * @param {number} [startWallMs]
+ * @returns {{clock: {value: number}, wallNowMs: Function, setTimeoutFn: Function, clearTimeoutFn: Function, advance: Function, pending: Function}}
  */
-function createFakeTimers() {
+function createFakeTimers(startWallMs = Date.UTC(2026, 0, 1, 12, 0, 0)) {
     const clock = { value: 0 };
     let nextId = 1;
     const timers = new Map();
@@ -73,6 +76,7 @@ function createFakeTimers() {
 
     return {
         clock,
+        wallNowMs: () => startWallMs + clock.value,
         setTimeoutFn,
         clearTimeoutFn,
         advance,
@@ -87,7 +91,8 @@ function createFakeTimers() {
  * @returns {{scheduler: TimedMessagesScheduler, timers: object, posted: string[], warnings: string[]}}
  */
 function createScheduler(overrides = {}) {
-    const timers = createFakeTimers();
+    const { startWallMs, ...schedulerOptions } = overrides;
+    const timers = createFakeTimers(startWallMs);
     const posted = [];
     const warnings = [];
     const logger = {
@@ -101,11 +106,13 @@ function createScheduler(overrides = {}) {
         isActivityFresh: () => true,
         isEventMode: () => false,
         now: () => timers.clock.value,
+        wallNowMs: timers.wallNowMs,
+        zone: () => "UTC",
         setTimeoutFn: timers.setTimeoutFn,
         clearTimeoutFn: timers.clearTimeoutFn,
         random: () => 0,
         logger,
-        ...overrides
+        ...schedulerOptions
     });
     return { scheduler, timers, posted, warnings };
 }
@@ -146,12 +153,14 @@ test("parseActivityWindowMinutes accepts positive integers and warns on invalid 
     assert.equal(parseActivityWindowMinutes(undefined, logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
     assert.equal(parseActivityWindowMinutes("", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
     assert.equal(parseActivityWindowMinutes("25", logger), 25);
-    assert.equal(parseActivityWindowMinutes("999999", logger), 999999);
+    assert.equal(parseActivityWindowMinutes("1440", logger), 1440);
 
     assert.equal(parseActivityWindowMinutes("0", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
     assert.equal(parseActivityWindowMinutes("1.5", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
     assert.equal(parseActivityWindowMinutes("abc", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
-    assert.equal(warnings.length, 3);
+    assert.equal(parseActivityWindowMinutes("1441", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(parseActivityWindowMinutes("9".repeat(400), logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(warnings.length, 5);
 });
 
 test("load keeps the first duplicate and skips unusable records with a warning", async () => {
@@ -217,6 +226,121 @@ test("a closed gate retries three times and then waits for the next interval", a
 
     timers.advance(RETRY_MS);
     assert.deepEqual(posted, []);
+    assert.equal(warnings.some((warning) => warning.includes("dropped")), true);
+
+    live = true;
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    scheduler.stop();
+});
+
+test("a stall past several intervals posts once and skips the missed slots", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    await scheduler.start([timedRecord("links", 10)]);
+
+    timers.advance(50 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    timers.advance(9 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"], "the next slot is 60 minutes, not 20");
+
+    timers.advance(MINUTE_MS);
+    assert.deepEqual(posted, ["links", "links"]);
+
+    scheduler.stop();
+});
+
+test("a stall with a closed gate drops one post and skips the missed slots", async () => {
+    let live = false;
+    const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });
+    await scheduler.start([timedRecord("links", 10)]);
+
+    timers.advance(50 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        timers.advance(RETRY_MS);
+    }
+    assert.equal(warnings.some((warning) => warning.includes("dropped")), true);
+
+    live = true;
+    timers.advance(8 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+
+    timers.advance(90 * 1000);
+    assert.deepEqual(posted, ["links"], "the backlog is not replayed");
+
+    scheduler.stop();
+});
+
+test("intervals of an hour or more keep their local wall-clock slot", async () => {
+    const zone = "America/New_York";
+    const start = DateTime.fromObject({ year: 2026, month: 3, day: 8, hour: 0, minute: 0 }, { zone });
+    const { scheduler, timers, posted } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    const firedLocalTimes = [];
+    const runTo = async (milliseconds) => {
+        timers.advance(milliseconds);
+        if (posted.length > firedLocalTimes.length) {
+            const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+            firedLocalTimes.push(local.toFormat("HH:mm"));
+        }
+    };
+
+    await runTo(60 * MINUTE_MS);
+    await runTo(60 * MINUTE_MS);
+    await runTo(60 * MINUTE_MS);
+
+    assert.deepEqual(firedLocalTimes, ["01:00", "03:00", "04:00"]);
+    assert.equal(posted.length, 3);
+
+    scheduler.stop();
+});
+
+test("a 1440-minute interval holds its local hour across a DST change", async () => {
+    const zone = "America/New_York";
+    const start = DateTime.fromObject({ year: 2026, month: 3, day: 7, hour: 20, minute: 0 }, { zone });
+    const { scheduler, timers, posted } = createScheduler({ zone: () => zone, startWallMs: start.toMillis() });
+    await scheduler.start([timedRecord("links", MAX_INTERVAL_MINUTES)]);
+
+    timers.advance(23 * 60 * MINUTE_MS - 1);
+    assert.deepEqual(posted, []);
+
+    timers.advance(1);
+    assert.deepEqual(posted, ["links"]);
+    const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+    assert.equal(local.toFormat("yyyy-MM-dd HH:mm"), "2026-03-08 20:00");
+
+    scheduler.stop();
+});
+
+test("a resume after a pause in retries restores the whole allowance", async () => {
+    let live = false;
+    const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });
+    await scheduler.start([timedRecord("links", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    timers.advance(RETRY_MS);
+    timers.advance(RETRY_MS);
+    assert.equal(warnings.filter((warning) => warning.includes("retry")).length, 3);
+
+    scheduler.pause();
+    scheduler.resume();
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+        timers.advance(RETRY_MS);
+        assert.deepEqual(posted, []);
+        assert.equal(warnings.some((warning) => warning.includes(`retry ${attempt} of 3`)), true);
+    }
+
+    timers.advance(RETRY_MS);
     assert.equal(warnings.some((warning) => warning.includes("dropped")), true);
 
     live = true;
@@ -309,6 +433,57 @@ test("stop clears everything", async () => {
 
     timers.advance(60 * MINUTE_MS);
     assert.deepEqual(posted, []);
+});
+
+test("the live poll sets, clears, and recovers the flag", async () => {
+    let reply = { online: true, data: [] };
+    let failing = false;
+    const fetchInfo = async () => {
+        if (failing) {
+            throw new Error("api down");
+        }
+        return reply;
+    };
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+        await kiaraBot.refreshStreamLive({ fetchInfo });
+        assert.equal(kiaraBot.isStreamLive(), true);
+
+        failing = true;
+        await kiaraBot.refreshStreamLive({ fetchInfo });
+        assert.equal(kiaraBot.isStreamLive(), false, "unknown status counts as offline");
+
+        failing = false;
+        reply = { online: false, data: [] };
+        await kiaraBot.refreshStreamLive({ fetchInfo });
+        assert.equal(kiaraBot.isStreamLive(), false);
+
+        reply = { online: true, data: [] };
+        await kiaraBot.refreshStreamLive({ fetchInfo });
+        assert.equal(kiaraBot.isStreamLive(), true);
+    } finally {
+        console.error = originalError;
+    }
+});
+
+test("timer commands match a stored tag that keeps capitals", async () => {
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "Links", Response: "Links here", Timer: "No" }
+    ], null, 2));
+    const replies = [];
+    const context = { channel: "broadcaster", ismod: true, notify: (message) => replies.push(message) };
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "links", "15"], context);
+    assert.equal(replies.at(-1), "@broadcaster !links: every 15 min.");
+    assert.deepEqual(kiaraBot.timedMessagesScheduler.list(), [{ tag: "Links", intervalMinutes: 15 }]);
+
+    await kiaraBot.handleTimerCommand("!timerlist", ["!timerlist"], context);
+    assert.equal(replies.at(-1), "@broadcaster timers: !Links (15 min)");
+
+    await kiaraBot.handleTimerCommand("!timerremove", ["!timerremove", "LINKS"], context);
+    assert.equal(replies.at(-1), "@broadcaster !links off. Built-in rotation is active.");
+    assert.deepEqual(kiaraBot.timedMessagesScheduler.list(), []);
 });
 
 test("formatTimerList truncates near the chat budget", () => {

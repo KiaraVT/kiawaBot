@@ -1,16 +1,29 @@
-import { getMonotonicMs, safeRotateIndex } from "./timeUtils.js";
+import { DateTime } from "luxon";
+import { getMonotonicMs, getStreamerTimezone, safeRotateIndex } from "./timeUtils.js";
 
+export const MINUTE_MS = 60 * 1000;
+export const MINUTES_PER_DAY = 24 * 60;
+export const MAX_INTERVAL_MINUTES = MINUTES_PER_DAY;
+export const MAX_ACTIVITY_WINDOW_MINUTES = MINUTES_PER_DAY;
 export const MIN_INTERVAL_MINUTES = 1;
-export const MAX_INTERVAL_MINUTES = 1440;
 export const DEFAULT_ACTIVITY_WINDOW_MINUTES = 10;
 export const DEFAULT_MIN_POST_GAP_MS = 20 * 1000;
 export const DEFAULT_RETRY_DELAY_MS = 30 * 1000;
 export const DEFAULT_MAX_RETRIES = 3;
 export const MAX_QUEUE_LENGTH = 20;
 export const DEFAULT_MAX_JITTER_MS = 60 * 1000;
-export const FALLBACK_INTERVAL_MS = 20 * 60 * 1000;
+export const FALLBACK_INTERVAL_MINUTES = 20;
+export const FALLBACK_INTERVAL_MS = FALLBACK_INTERVAL_MINUTES * 60 * 1000;
 export const DEFAULT_LIST_MAX_LENGTH = 400;
-export const MINUTE_MS = 60 * 1000;
+
+/**
+ * Intervals that reach this length keep a local wall-clock slot instead of
+ * counting elapsed time, so a daily post stays on its local hour.
+ */
+export const WALL_CLOCK_MIN_INTERVAL_MINUTES = 60;
+
+/** Upper bound for the loop that skips missed slots after a stall. */
+const MAX_CATCH_UP_STEPS = 1000;
 
 /**
  * Commands used by the built-in rotation when no command is marked timed.
@@ -76,7 +89,21 @@ export function parseActivityWindowMinutes(rawValue, logger = console) {
         logger.warn(`[Timers] Activity window must be positive. Using ${DEFAULT_ACTIVITY_WINDOW_MINUTES} minutes.`);
         return DEFAULT_ACTIVITY_WINDOW_MINUTES;
     }
+    if (!Number.isFinite(minutes) || minutes > MAX_ACTIVITY_WINDOW_MINUTES) {
+        logger.warn(`[Timers] Activity window must be at most ${MAX_ACTIVITY_WINDOW_MINUTES} minutes. Using ${DEFAULT_ACTIVITY_WINDOW_MINUTES} minutes.`);
+        return DEFAULT_ACTIVITY_WINDOW_MINUTES;
+    }
     return minutes;
+}
+
+/**
+ * Decide whether an interval holds a local wall-clock slot.
+ *
+ * @param {number} intervalMinutes
+ * @returns {boolean}
+ */
+function isWallClockInterval(intervalMinutes) {
+    return intervalMinutes >= WALL_CLOCK_MIN_INTERVAL_MINUTES;
 }
 
 /**
@@ -146,7 +173,8 @@ function buildEntries(records, logger) {
             skipped += 1;
             return;
         }
-        if (seenTags.has(tag)) {
+        const tagKey = tag.toLowerCase();
+        if (seenTags.has(tagKey)) {
             logger.warn(`[Timers] Skipped duplicate timed tag "${tag}".`);
             skipped += 1;
             return;
@@ -161,13 +189,14 @@ function buildEntries(records, logger) {
             skipped += 1;
             return;
         }
-        seenTags.add(tag);
+        seenTags.add(tagKey);
         entries.push({
             tag,
             intervalMinutes: record.IntervalMinutes,
             nextHandle: null,
             retryHandle: null,
             nextDueMs: 0,
+            nextWallDueMs: 0,
             retries: 0
         });
     });
@@ -188,6 +217,8 @@ export class TimedMessagesScheduler {
      * @param {() => boolean} [options.isActivityFresh]
      * @param {() => boolean} [options.isEventMode]
      * @param {() => number} [options.now]
+     * @param {() => number} [options.wallNowMs]
+     * @param {() => string} [options.zone]
      * @param {Function} [options.setTimeoutFn]
      * @param {Function} [options.clearTimeoutFn]
      * @param {() => number} [options.random]
@@ -207,11 +238,14 @@ export class TimedMessagesScheduler {
         this.isActivityFresh = options.isActivityFresh || (() => true);
         this.isEventMode = options.isEventMode || (() => false);
         this.now = options.now || getMonotonicMs;
+        this.wallNowMs = options.wallNowMs || Date.now;
+        this.zone = options.zone || getStreamerTimezone;
         this.setTimeoutFn = options.setTimeoutFn || setTimeout;
         this.clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
         this.random = options.random || Math.random;
         this.logger = options.logger || console;
-        this.minPostGapMs = options.minPostGapMs ?? DEFAULT_MIN_POST_GAP_MS;        this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+        this.minPostGapMs = options.minPostGapMs ?? DEFAULT_MIN_POST_GAP_MS;
+        this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
         this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
         this.maxQueueLength = options.maxQueueLength ?? MAX_QUEUE_LENGTH;
         this.maxJitterMs = options.maxJitterMs ?? DEFAULT_MAX_JITTER_MS;
@@ -227,6 +261,7 @@ export class TimedMessagesScheduler {
         this.paused = false;
         this.started = false;
         this.stopped = true;
+        this.zoneWarningLogged = false;
     }
 
     /**
@@ -332,11 +367,13 @@ export class TimedMessagesScheduler {
         if (!isValidIntervalMinutes(intervalMinutes)) {
             return false;
         }
-        const existing = this.entries.find((entry) => entry.tag === tag);
+        const existing = this.#findEntry(tag);
         if (existing) {
             this.#clearItemTimers(existing);
             this.#dropQueuedItem(existing);
+            existing.tag = tag;
             existing.intervalMinutes = intervalMinutes;
+            existing.nextWallDueMs = 0;
             this.#armEntry(existing, true);
             return true;
         }
@@ -347,7 +384,15 @@ export class TimedMessagesScheduler {
             this.fallback = null;
         }
 
-        const entry = { tag, intervalMinutes, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+        const entry = {
+            tag,
+            intervalMinutes,
+            nextHandle: null,
+            retryHandle: null,
+            nextDueMs: 0,
+            nextWallDueMs: 0,
+            retries: 0
+        };
         this.entries.push(entry);
         this.#armEntry(entry, true);
         return true;
@@ -360,11 +405,12 @@ export class TimedMessagesScheduler {
      * @returns {boolean}
      */
     stopEntry(tag) {
-        const index = this.entries.findIndex((entry) => entry.tag === tag);
-        if (index === -1) {
+        const entry = this.#findEntry(tag);
+        if (!entry) {
             return false;
         }
-        const [entry] = this.entries.splice(index, 1);
+        const index = this.entries.indexOf(entry);
+        this.entries.splice(index, 1);
         this.#clearItemTimers(entry);
         this.#dropQueuedItem(entry);
 
@@ -458,7 +504,7 @@ export class TimedMessagesScheduler {
         if (!this.fallback || !this.started || this.stopped || this.paused) {
             return;
         }
-        this.#armItem(this.fallback, this.fallbackIntervalMs, resetDue);
+        this.#armItem(this.fallback, FALLBACK_INTERVAL_MINUTES, resetDue);
     }
 
     /**
@@ -470,30 +516,121 @@ export class TimedMessagesScheduler {
         if (!this.started || this.stopped || this.paused) {
             return;
         }
-        this.#armItem(entry, entry.intervalMinutes * MINUTE_MS, resetDue);
+        this.#armItem(entry, entry.intervalMinutes, resetDue);
     }
 
     /**
+     * Arm one item.
+     * Intervals of an hour or more keep their local wall-clock slot and use the
+     * monotonic clock only for the delay, so a daily post survives DST changes.
+     *
      * @param {object} item
-     * @param {number} intervalMs
+     * @param {number} intervalMinutes
      * @param {boolean} [resetDue]
      * @returns {void}
      */
-    #armItem(item, intervalMs, resetDue = false) {
+    #armItem(item, intervalMinutes, resetDue = false) {
         this.#clearItemTimers(item);
-        const jitter = this.maxJitterMs > 0 ? Math.floor(this.random() * this.maxJitterMs) : 0;
+        if (resetDue) {
+            item.retries = 0;
+        }
+        const firstArm = resetDue || item.nextDueMs === 0;
+
+        if (isWallClockInterval(intervalMinutes)) {
+            const anchorWallMs = firstArm ? this.wallNowMs() : item.nextWallDueMs;
+            const nextWallDueMs = this.#addIntervalMinutes(anchorWallMs, intervalMinutes);
+            if (nextWallDueMs !== null) {
+                item.nextWallDueMs = nextWallDueMs + (firstArm ? this.#pickJitter() : 0);
+                this.#scheduleItem(item, intervalMinutes, item.nextWallDueMs - this.wallNowMs());
+                return;
+            }
+            this.#warnUnusableZone();
+        }
+
+        this.#scheduleInterval(item, intervalMinutes, firstArm);
+    }
+
+    /**
+     * Arm an item on the monotonic clock by whole intervals.
+     *
+     * @param {object} item
+     * @param {number} intervalMinutes
+     * @param {boolean} resetDue
+     * @returns {void}
+     */
+    #scheduleInterval(item, intervalMinutes, resetDue) {
         const base = resetDue || item.nextDueMs === 0 ? this.now() : item.nextDueMs;
-        item.nextDueMs = base + intervalMs + jitter;
-        const delay = Math.max(0, item.nextDueMs - this.now());
-        item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), delay);
+        const jitter = resetDue ? this.#pickJitter() : 0;
+        item.nextWallDueMs = 0;
+        this.#scheduleItem(item, intervalMinutes, base + intervalMinutes * MINUTE_MS + jitter - this.now());
     }
 
     /**
      * @param {object} item
-     * @param {number} intervalMs
+     * @param {number} intervalMinutes
+     * @param {number} delayMs
      * @returns {void}
      */
-    #onDue(item, intervalMs) {
+    #scheduleItem(item, intervalMinutes, delayMs) {
+        const delay = Math.max(0, delayMs);
+        item.nextDueMs = this.now() + delay;
+        item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMinutes), delay);
+    }
+
+    /**
+     * Move an item to its next future slot, skipping every missed slot.
+     *
+     * @param {object} item
+     * @param {number} intervalMinutes
+     * @returns {void}
+     */
+    #advanceItem(item, intervalMinutes) {
+        if (isWallClockInterval(intervalMinutes) && item.nextWallDueMs > 0) {
+            let nextWallDueMs = item.nextWallDueMs;
+            for (let step = 0; step < MAX_CATCH_UP_STEPS; step += 1) {
+                nextWallDueMs = this.#addIntervalMinutes(nextWallDueMs, intervalMinutes);
+                if (nextWallDueMs === null) {
+                    break;
+                }
+                if (nextWallDueMs > this.wallNowMs()) {
+                    item.nextWallDueMs = nextWallDueMs;
+                    this.#scheduleItem(item, intervalMinutes, nextWallDueMs - this.wallNowMs());
+                    return;
+                }
+            }
+            if (nextWallDueMs !== null) {
+                const nowWallMs = this.wallNowMs();
+                if (nextWallDueMs > nowWallMs) {
+                    item.nextWallDueMs = nextWallDueMs;
+                    this.#scheduleItem(item, intervalMinutes, nextWallDueMs - nowWallMs);
+                    return;
+                }
+                // The catch-up bound was reached; restart the cadence from now.
+                const resynced = this.#addIntervalMinutes(nowWallMs, intervalMinutes);
+                if (resynced !== null) {
+                    item.nextWallDueMs = resynced;
+                    this.#scheduleItem(item, intervalMinutes, resynced - nowWallMs);
+                    return;
+                }
+            }
+            this.#warnUnusableZone();
+        }
+
+        const intervalMs = intervalMinutes * MINUTE_MS;
+        let nextDueMs = (item.nextDueMs > 0 ? item.nextDueMs : this.now()) + intervalMs;
+        for (let step = 0; step < MAX_CATCH_UP_STEPS && nextDueMs <= this.now(); step += 1) {
+            nextDueMs += intervalMs;
+        }
+        item.nextWallDueMs = 0;
+        this.#scheduleItem(item, intervalMinutes, nextDueMs - this.now());
+    }
+
+    /**
+     * @param {object} item
+     * @param {number} intervalMinutes
+     * @returns {void}
+     */
+    #onDue(item, intervalMinutes) {
         item.nextHandle = null;
         item.retryHandle = null;
         if (!this.started || this.stopped || this.paused) {
@@ -503,23 +640,75 @@ export class TimedMessagesScheduler {
         if (this.#gateOpen()) {
             item.retries = 0;
             this.#postFromItem(item);
-            item.nextDueMs += intervalMs;
-            const delay = Math.max(0, item.nextDueMs - this.now());
-            item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), delay);
+            this.#advanceItem(item, intervalMinutes);
             return;
         }
 
         if (item.retries < this.maxRetries) {
             item.retries += 1;
             this.logger.warn(`[Timers] ${this.#label(item)} is blocked; retry ${item.retries} of ${this.maxRetries}.`);
-            item.retryHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), this.retryDelayMs);
+            item.retryHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMinutes), this.retryDelayMs);
             return;
         }
 
         this.logger.warn(`[Timers] Post for ${this.#label(item)} dropped after ${this.maxRetries} retries.`);
         item.retries = 0;
-        item.nextDueMs = this.now() + intervalMs;
-        item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), intervalMs);
+        this.#advanceItem(item, intervalMinutes);
+    }
+
+    /**
+     * Add whole minutes on the streamer wall clock.
+     * Returns null when the zone is unusable.
+     *
+     * @param {number} epochMs
+     * @param {number} minutes
+     * @returns {number | null}
+     */
+    #addIntervalMinutes(epochMs, minutes) {
+        try {
+            const zone = String(this.zone() || "").trim();
+            const base = DateTime.fromMillis(epochMs, { zone });
+            if (!base.isValid) {
+                return null;
+            }
+            // Whole days keep the local hour across DST; the remainder is elapsed.
+            const days = Math.floor(minutes / MAX_INTERVAL_MINUTES);
+            const next = base.plus({ days, minutes: minutes % MAX_INTERVAL_MINUTES });
+            return next.isValid ? next.toMillis() : null;
+        } catch (error) {
+            this.logger.warn("[Timers] Wall-clock conversion failed:", error);
+            return null;
+        }
+    }
+
+    /**
+     * @returns {number}
+     */
+    #pickJitter() {
+        if (this.maxJitterMs <= 0) {
+            return 0;
+        }
+        return Math.floor(this.random() * this.maxJitterMs);
+    }
+
+    /**
+     * @returns {void}
+     */
+    #warnUnusableZone() {
+        if (this.zoneWarningLogged) {
+            return;
+        }
+        this.zoneWarningLogged = true;
+        this.logger.warn("[Timers] Streamer timezone is unusable; intervals of an hour or more fall back to elapsed time.");
+    }
+
+    /**
+     * @param {string} tag
+     * @returns {object | undefined}
+     */
+    #findEntry(tag) {
+        const tagKey = tag.toLowerCase();
+        return this.entries.find((entry) => entry.tag.toLowerCase() === tagKey);
     }
 
     /**

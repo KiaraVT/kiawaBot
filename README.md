@@ -104,14 +104,16 @@ The bot persists the mode in `data/eventMode.json` and restores it after a resta
 
 Timed messages repeat an existing command on its own interval. The broadcaster and moderators mark a command with `!timeradd <tag> <minutes>`, so the command response already lives in `data/command_List.json`.
 
-- A timed record carries `Timer: Yes` and a whole-minute `IntervalMinutes` from 1 to 1440. `!timerremove <tag>` clears both, and `!timerlist` shows the current set.
-- The bot posts after one full interval plus a random delay of up to 60 seconds. Posts are spaced at least 20 seconds apart, and at most 20 wait in the gap queue.
-- A post runs only while a non-bot chatter sent a message inside the activity window and the stream is live. Unknown live status counts as offline. A blocked post retries every 30 seconds at most three times, then waits for the next interval.
+- A timed record carries `Timer: Yes` and a whole-minute `IntervalMinutes` from 1 to 1440. `!timerremove <tag>` clears both, and `!timerlist` shows the current set. Tag matching ignores letter case.
+- Intervals below 60 minutes count elapsed time. Intervals of 60 minutes or more keep their local wall-clock slot for the broadcaster timezone, so a daily post stays on its local hour across daylight saving changes. An unusable timezone logs one warning and falls back to elapsed time.
+- The first post of an entry waits one full interval plus a random delay of up to 60 seconds. Posts are spaced at least 20 seconds apart, and at most 20 wait in the gap queue.
+- A stall longer than one interval skips the missed slots and posts once at the next future slot instead of replaying the backlog.
+- A post runs only while a non-bot chatter sent a message inside the activity window and the stream is live. The bot checks live status every 60 seconds and on stream events, and an unknown status counts as offline. A blocked post retries every 30 seconds at most three times, then waits for the next interval.
 - Event mode clears every timer and resumes fresh intervals when the event ends.
 - When no usable timed record exists, the bot falls back to the previous built-in rotation of `discord`, `kofi`, `socials2`, `socials1`, `links`, `patreon`, `youtube`, and `archives` every 20 minutes with the same gates.
 - Unusable records are skipped with a bot log warning. The first record wins for a duplicated tag.
 
-Set `TIMED_MESSAGES_ENABLED=false` to keep the bot running without timed posts. `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` changes the activity window and defaults to 10. An invalid window logs a warning and uses the default. Both variables appear in the environment table below.
+Set `TIMED_MESSAGES_ENABLED=false` to keep the bot running without timed posts. `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` changes the activity window from 1 to 1440 and defaults to 10. An invalid or out-of-range window logs a warning and uses the default. Both variables appear in the environment table below.
 
 ---
 
@@ -220,7 +222,7 @@ The page also honors `prefers-reduced-motion: reduce` and zeroes both durations 
    | `WEB_PORT` | Port for the dashboard server (default: `8081`). Also allowlisted for overlay upgrades. |
 | `OVERLAY_ALLOWED_ORIGINS` | Comma separated Origin allowlist for the overlay WebSocket server. Replaces the default loopback dashboard origins and local file sources. `*` disables the check and accepts every origin, and an empty value rejects every browser page. |
    | `TIMED_MESSAGES_ENABLED` | Set to `false` to keep the bot running without timed chat messages. Any other value leaves them on. |
-   | `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` | Minutes a non-bot chat message keeps timed messages eligible. Defaults to `10`. |
+   | `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` | Minutes a non-bot chat message keeps timed messages eligible, from 1 to 1440. Defaults to `10`. |
    | `NODE_ENV` | Runtime environment (`production` or `development`) |
 
 ---

@@ -417,6 +417,14 @@ async function performGracefulExit(options = {}) {
             validationTicker = null;
         }
         timedMessagesScheduler.stop();
+        if (livePollTimer) {
+            clearInterval(livePollTimer);
+            livePollTimer = null;
+        }
+        if (streamInfo) {
+            clearTimeout(streamInfo);
+            streamInfo = null;
+        }
         authData.saveDataImmediate();
 
         const closePromises = [];
@@ -2069,12 +2077,41 @@ export function setStreamLive(live) {
     streamIsLive = live === true;
 }
 
+/**
+ * @returns {boolean} The cached live status used by the timed message gate.
+ */
+export function isStreamLive() {
+    return streamIsLive;
+}
+
+const LIVE_POLL_INTERVAL_MS = 60 * 1000;
+let livePollTimer = null;
+
 if (isMainModule) {
     streamInfo = setTimeout(() => {
-        getStreamInfo(broadcasterID, 'all', '1')
-            .then(result => setStreamLive(result?.online === true))
-            .catch(err => console.error('[StreamInfo] Initial check failed:', formatAxiosError(err)));
+        void refreshStreamLive();
     }, 2000);
+    livePollTimer = setInterval(() => {
+        void refreshStreamLive();
+    }, LIVE_POLL_INTERVAL_MS);
+}
+
+/**
+ * Read the live status and store it for the timed message gate.
+ * A failed read clears the flag, because unknown status counts as offline.
+ *
+ * @param {object} [options] Test-only injection seam for the API read.
+ * @returns {Promise<void>}
+ */
+export async function refreshStreamLive(options = {}) {
+    const fetchInfo = options.fetchInfo || getStreamInfo;
+    try {
+        const result = await fetchInfo(broadcasterID, 'all', '1');
+        setStreamLive(result?.online === true);
+    } catch (error) {
+        setStreamLive(false);
+        console.error('[StreamInfo] Live status check failed; timed messages pause until the next check:', formatAxiosError(error));
+    }
 }
 
 async function getStreamInfo(broadcaster_id, type, first) {
@@ -2445,6 +2482,17 @@ function normalizeTimerTag(rawTag) {
 }
 
 /**
+ * Match a command record by tag, ignoring the stored tag casing.
+ *
+ * @param {object} candidate
+ * @param {string} tag Lowercased, trimmed tag without the leading `!`.
+ * @returns {boolean}
+ */
+function findTimerRecord(candidate, tag) {
+    return typeof candidate.Tag === "string" && normalizeTimerTag(candidate.Tag) === tag;
+}
+
+/**
  * @param {string} channel
  * @param {Function} notify
  * @returns {Promise<void>}
@@ -2466,10 +2514,11 @@ async function handleTimerList(channel, notify) {
             continue;
         }
         const tag = record.Tag.trim();
-        if (!tag || seen.has(tag) || !isValidIntervalMinutes(record.IntervalMinutes)) {
+        const tagKey = tag.toLowerCase();
+        if (!tag || seen.has(tagKey) || !isValidIntervalMinutes(record.IntervalMinutes)) {
             continue;
         }
-        seen.add(tag);
+        seen.add(tagKey);
         entries.push({ tag, intervalMinutes: record.IntervalMinutes });
     }
 
@@ -2511,7 +2560,7 @@ async function handleTimerAdd(args, channel, notify) {
             if (!Array.isArray(records)) {
                 throw new TypeError("Command list must be an array");
             }
-            const record = records.find((candidate) => candidate && candidate.Tag === tag);
+            const record = records.find((candidate) => candidate && findTimerRecord(candidate, tag));
             if (!record) {
                 await notify(`@${channel} unknown tag !${tag}.`);
                 return;
@@ -2525,7 +2574,7 @@ async function handleTimerAdd(args, channel, notify) {
             record.Timer = "Yes";
             record.IntervalMinutes = intervalMinutes;
             writeAtomicSync(command_Path, records, { spaces: 2 });
-            timedMessagesScheduler.startEntry(tag, intervalMinutes);
+            timedMessagesScheduler.startEntry(record.Tag, intervalMinutes);
             await notify(wasTimed
                 ? `@${channel} !${tag} now every ${intervalMinutes} min.`
                 : `@${channel} !${tag}: every ${intervalMinutes} min.`);
@@ -2560,7 +2609,7 @@ async function handleTimerRemove(args, channel, notify) {
             if (!Array.isArray(records)) {
                 throw new TypeError("Command list must be an array");
             }
-            const record = records.find((candidate) => candidate && candidate.Tag === tag);
+            const record = records.find((candidate) => candidate && findTimerRecord(candidate, tag));
             if (!record) {
                 await notify(`@${channel} unknown tag !${tag}.`);
                 return;
@@ -2573,7 +2622,7 @@ async function handleTimerRemove(args, channel, notify) {
             record.Timer = "No";
             delete record.IntervalMinutes;
             writeAtomicSync(command_Path, records, { spaces: 2 });
-            timedMessagesScheduler.stopEntry(tag);
+            timedMessagesScheduler.stopEntry(record.Tag);
             const remaining = records.some((candidate) => candidate && candidate !== record && candidate.Timer === "Yes");
             const suffix = remaining ? "" : " Built-in rotation is active.";
             await notify(`@${channel} !${tag} off.${suffix}`);

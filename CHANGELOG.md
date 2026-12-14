@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `.github/workflows/pages.yml` deploy workflow. Validation holds read-only permissions, and deploy holds `pages: write` and `id-token: write` only.
 - Added `docs/public-site.md` and a pull request checklist for snapshot exports.
 - Extended `AGENTS.md` with a workflow section, commit attribution requirements, a label-change prohibition, and prose style guidance adopted from `abuzucom/agents` and `abuzucom/portableops`.
-- Added configurable timed chat messages. A command record marked `Timer: Yes` with an `IntervalMinutes` value posts on its own drift-compensated interval while chat is active and the stream is live. The broadcaster and mods manage entries with `!timeradd`, `!timerremove`, and `!timerlist`. Event mode pauses all timers, and the built-in 20-minute rotation remains when no timer exists.
+- Added configurable timed chat messages. A command record marked `Timer: Yes` with an `IntervalMinutes` value posts on its own interval while chat is active and the stream is live. The broadcaster and mods manage entries with `!timeradd`, `!timerremove`, and `!timerlist`. Event mode pauses all timers, and the built-in 20-minute rotation remains when no timer exists.
+- Timed intervals of an hour or more keep their local wall-clock slot for the broadcaster timezone, so daily posts hold their hour across daylight saving changes. Shorter intervals count elapsed time. A late fire skips missed slots instead of replaying the backlog.
+- The bot refreshes live status every 60 seconds and treats an unknown status as offline, so a failed check no longer blocks or enables timed posts indefinitely. Tag management matches records without regard to letter case.
 
 ### Changed
 - Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.
