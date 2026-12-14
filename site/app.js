@@ -13,7 +13,7 @@ const generatedAt = document.querySelector("#generated-at");
 const UNATTRIBUTED_LABEL = "Unattributed quote";
 const LOAD_FAILED_MESSAGE = "The public archive could not be read.";
 const LOCALE = "en";
-const LIVE_DELAY_MS = 200;
+export const LIVE_DELAY_MS = 200;
 
 let quotes = [];
 let totalQuotes = 0;
