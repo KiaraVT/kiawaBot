@@ -177,7 +177,7 @@ The default allowlist covers `http://127.0.0.1:8081`, `http://localhost:8081`, a
    | `BOT_ID` | Twitch user ID of the bot account |
    | `BROADCASTER_NAME` | Twitch channel name where the bot operates |
    | `BROADCASTER_ID` | Twitch channel user ID |
-   | `WEB_PORT` | Port for the dashboard and overlay server (default: `8081`) |
+   | `WEB_PORT` | Port for the dashboard server (default: `8081`). Also allowlisted for overlay upgrades. |
 | `OVERLAY_ALLOWED_ORIGINS` | Comma separated Origin allowlist for the overlay WebSocket server. Replaces the default loopback dashboard origins and local file sources. `*` accepts every origin and an empty value rejects every browser page. |
    | `NODE_ENV` | Runtime environment (`production` or `development`) |
 
