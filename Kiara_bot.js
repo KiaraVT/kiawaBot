@@ -590,7 +590,7 @@ export {
 };
 
 // Test-only seams for deterministic behavioral coverage.
-export { getActiveDuelTimeoutCount, getDuelQueueLength, processDuelQueue };
+export { getActiveDuelTimeoutCount, getDuelQueueLength, processDuelQueue, getBadgeVersion, resetBadgeCache };
 
 
 //send a GET request to the Twitch API
@@ -660,21 +660,32 @@ function getUserInfo(user_Name) {
 // #region ==================== BADGES =====================
 
 /**
- * Map of badge set IDs and version IDs to the original version objects from Twitch.
- * Easier data structure to work with than the original API response.
+ * Badge sets and versions from Twitch, kept apart per badge scope.
+ * Global and channel badges share set IDs and version IDs, so mixing them in
+ * one map lets a global version masquerade as a channel version.
  * @example
  * {
- *   "bits": {
- *     "1": {
- *       "image_url_4x": "https://path.to/some/badge.jpg",
- *       // many other properties
+ *   channel: {
+ *     "subscriber": {
+ *       "1": {
+ *         "image_url_4x": "https://path.to/some/badge.jpg",
+ *         // many other properties
+ *       },
+ *       // many other versions
  *     },
- *     // many other versions
+ *     // many other sets
  *   },
- *   // many other sets
+ *   global: {
+ *     // same shape, filled from the global badge endpoint
+ *   }
  * }
  */
-const allBadges = {};
+const badgesByScope = {
+    channel: {},
+    global: {}
+};
+let badgesLoaded = false;
+let badgesLoadPromise = null;
 
 /**
  * Add a badge API request's response data to the provided target object.
@@ -709,32 +720,71 @@ function getGlobalBadges() {
     });
 }
 
-async function getBadgeVersion(set_id, version_id) {
-    // if there are no badges loaded yet...
-    if (Object.keys(allBadges).length < 1) {
-        try {
-            // fetch badges from Twitch API
-            const channelBadges = await getChannelBadges(broadcasterID);
-            const globalBadges = await getGlobalBadges();
+async function loadBadges(channelFetcher, globalFetcher) {
+    const channelBadges = await channelFetcher(broadcasterID);
+    const globalBadges = await globalFetcher();
 
-            // merge all kinds of badges into tempBadges first, so we don't partially fill allBadges and have an error partway through
-            const tempBadges = {};
-            addTwitchBadges(tempBadges, globalBadges);
-            addTwitchBadges(tempBadges, channelBadges);
+    // build both scopes first, so a failed fetch does not leave a half-filled cache
+    const channelScope = {};
+    const globalScope = {};
+    addTwitchBadges(channelScope, channelBadges);
+    addTwitchBadges(globalScope, globalBadges);
 
-            // merge tempBadges into allBadges
-            Object.assign(allBadges, tempBadges);
+    badgesByScope.channel = channelScope;
+    badgesByScope.global = globalScope;
+    badgesLoaded = true;
+}
+
+/**
+ * Reset the badge cache. Test-only seam.
+ */
+function resetBadgeCache() {
+    badgesByScope.channel = {};
+    badgesByScope.global = {};
+    badgesLoaded = false;
+    badgesLoadPromise = null;
+}
+
+/**
+ * Resolve a badge version, preferring the channel scope over the global scope.
+ * @param {string} set_id - Badge set ID from the chat message tags.
+ * @param {string} version_id - Badge version ID from the chat message tags.
+ * @returns {Object|undefined} The matching Twitch badge version object.
+ */
+function resolveBadgeVersion(set_id, version_id) {
+    for (const scope of ["channel", "global"]) {
+        const set = badgesByScope[scope][set_id];
+        if (!set) {
+            continue;
         }
-        catch (error) {
-            console.log("Total failure fetching badges:", error);
-        }
-    }
-    const set = allBadges[set_id];
-    if (set) {
         const version = set[version_id];
         if (version) {
             return version;
         }
+    }
+    return undefined;
+}
+
+async function getBadgeVersion(set_id, version_id, fetchers = {}) {
+    // if there are no badges loaded yet...
+    if (!badgesLoaded) {
+        // share one in-flight load so concurrent messages do not fetch twice
+        if (!badgesLoadPromise) {
+            const channelFetcher = fetchers.channel || getChannelBadges;
+            const globalFetcher = fetchers.global || getGlobalBadges;
+            badgesLoadPromise = loadBadges(channelFetcher, globalFetcher)
+                .catch((error) => {
+                    console.log("Total failure fetching badges:", error);
+                })
+                .finally(() => {
+                    badgesLoadPromise = null;
+                });
+        }
+        await badgesLoadPromise;
+    }
+    const version = resolveBadgeVersion(set_id, version_id);
+    if (version) {
+        return version;
     }
     console.log(`Badge version not found for set_id: ${set_id}, version_id: ${version_id}`);
     return undefined;
