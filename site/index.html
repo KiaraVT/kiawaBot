@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta
+            http-equiv="Content-Security-Policy"
+            content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+        >
+        <meta
+            name="description"
+            content="Public archive of KiaraBot chat quotes, plus attendance streak totals for the channel."
+        >
+        <title>KiaraBot quotes and streaks</title>
+        <link rel="icon" href="favicon.svg" type="image/svg+xml">
+        <link rel="stylesheet" href="styles.css">
+        <script type="module" src="app.js"></script>
+    </head>
+    <body>
+        <a class="skip-link" href="#main">Skip to content</a>
+        <header class="site-header">
+            <p class="wordmark">KiaraBot</p>
+            <nav aria-label="Sections">
+                <a href="#quotes">Quotes</a>
+                <a href="#stats">Stats</a>
+            </nav>
+        </header>
+        <main id="main">
+            <section class="intro" aria-labelledby="site-title">
+                <p class="eyebrow">Community archive</p>
+                <h1 id="site-title">The things chat said, and who kept coming back.</h1>
+                <p class="lede">
+                    A published snapshot of channel quotes and attendance streaks. The page is
+                    static and republishes whenever a new snapshot ships.
+                </p>
+            </section>
+            <section id="quotes" class="archive" aria-labelledby="quotes-title">
+                <div class="section-heading">
+                    <p class="eyebrow">01</p>
+                    <h2 id="quotes-title">Quotes</h2>
+                </div>
+                <div class="search">
+                    <label for="query">Search quotes</label>
+                    <input
+                        id="query"
+                        type="search"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="Type to filter"
+                    >
+                    <p id="result-count" class="utility" aria-live="polite"></p>
+                </div>
+                <ol id="quote-list" class="quote-list"></ol>
+                <p id="quote-empty" class="empty" hidden>No quotes published yet.</p>
+            </section>
+            <section id="stats" class="stats" aria-labelledby="stats-title">
+                <div class="section-heading">
+                    <p class="eyebrow">02</p>
+                    <h2 id="stats-title">Streak stats</h2>
+                </div>
+                <dl class="summary">
+                    <div>
+                        <dt>Quotes archived</dt>
+                        <dd><span id="quote-count">0</span></dd>
+                    </div>
+                    <div>
+                        <dt>Viewers with a streak</dt>
+                        <dd><span id="viewer-count">0</span></dd>
+                    </div>
+                </dl>
+                <div class="boards">
+                    <div>
+                        <h3 id="current-title">Longest current streaks</h3>
+                        <ol id="current-list" class="board" aria-labelledby="current-title"></ol>
+                    </div>
+                    <div>
+                        <h3 id="best-title">Longest recorded streaks</h3>
+                        <ol id="best-list" class="board" aria-labelledby="best-title"></ol>
+                    </div>
+                </div>
+            </section>
+        </main>
+        <footer>
+            <p class="utility">
+                Snapshot generated <time id="generated-at">when the archive was published</time>.
+                Names come from chat handles. Removal needs a new snapshot.
+            </p>
+        </footer>
+    </body>
+</html>
