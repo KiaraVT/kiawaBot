@@ -752,9 +752,12 @@ function getGlobalBadges() {
     });
 }
 
+const defaultChannelFetcher = (broadcasterId) => getChannelBadges(broadcasterId);
+const defaultGlobalFetcher = () => getGlobalBadges();
+
 const badgeFetchDefaults = {
-    channel: (broadcasterId) => getChannelBadges(broadcasterId),
-    global: () => getGlobalBadges()
+    channel: defaultChannelFetcher,
+    global: defaultGlobalFetcher
 };
 
 /**
@@ -762,8 +765,8 @@ const badgeFetchDefaults = {
  * @param {Object} [fetchers] - Optional channel and global replacements. Omit to restore the Twitch fetchers.
  */
 function setBadgeFetchDefaults(fetchers = {}) {
-    badgeFetchDefaults.channel = fetchers.channel || ((broadcasterId) => getChannelBadges(broadcasterId));
-    badgeFetchDefaults.global = fetchers.global || (() => getGlobalBadges());
+    badgeFetchDefaults.channel = fetchers.channel || defaultChannelFetcher;
+    badgeFetchDefaults.global = fetchers.global || defaultGlobalFetcher;
 }
 
 async function loadBadges(channelFetcher, globalFetcher, generation, attemptedAt) {
