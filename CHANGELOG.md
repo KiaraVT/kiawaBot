@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `jsdom` 31.3.0 as a devDependency so the overlay test can render `webserver/www/chatwidget.html` and assert that a chat message reaches the page.
 
 ### Fixed
+- Kept a `!settimezone` re-anchor effective while event mode holds the timers. A paused slot is rebuilt in the new zone and armed on resume, and wall-anchored entries resume on their stored slot instead of a fresh interval.
+- Kept the wall anchor when a zone is unusable at arm time, so an entry returns to a wall-clock slot once the zone resolves instead of staying on elapsed time.
 - Kept one post per local hour for wall-anchored timed intervals across a fall-back transition. The local label now wins over the elapsed count, so the repeated hour fires once and a spring-forward hour fires once. `!settimezone` re-anchors pending slots to the new zone.
 - Stopped the 60 second live-status poll from running stream start streak bookkeeping. An unchanged stream no longer warns on every tick or rereads the streak file, and the poll reads stay silent. Only stream events and the startup check record streaks.
 - Allowed any number of overlay clients to share the chat feed at once. The overlay WebSocket server now tracks every connected browser source, removes a client when its socket closes or errors, and drops clients that stop answering a 30 second heartbeat ping. A socket error now terminates the client instead of leaving it unmanaged, and a closed server is rebuilt with a fresh heartbeat on the next start. The server caps concurrent clients at 64, caps a client frame at 4 KiB, and disconnects a client whose send buffer passes 8 MiB. A bind failure now exits non-zero so the supervisor restarts the bot.

@@ -386,6 +386,55 @@ test("a timezone change re-anchors pending wall slots to the new zone", async ()
     scheduler.stop();
 });
 
+test("a timezone change during a pause re-anchors the slot that resume arms", async () => {
+    let zone = "UTC";
+    const start = DateTime.fromObject({ year: 2026, month: 1, day: 1, hour: 0, minute: 0 }, { zone: "UTC" });
+    const { scheduler, timers, posted } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    scheduler.pause();
+    zone = "Asia/Tokyo";
+    assert.equal(scheduler.reanchorWallSlots(), 1, "the paused slot is still re-anchored");
+
+    scheduler.resume();
+    timers.advance(59 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+    timers.advance(MINUTE_MS);
+    assert.deepEqual(posted, ["links", "links"]);
+
+    const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+    assert.equal(local.toFormat("HH:mm"), "11:00", "resume arms the re-anchored slot");
+
+    scheduler.stop();
+});
+
+test("an entry armed in an unusable zone re-anchors once the zone resolves", async () => {
+    let zone = "Not/AZone";
+    const start = DateTime.fromObject({ year: 2026, month: 1, day: 1, hour: 0, minute: 0 }, { zone: "UTC" });
+    const { scheduler, timers, posted, warnings } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    zone = "Asia/Tokyo";
+    assert.equal(scheduler.reanchorWallSlots(), 1, "the anchor survived the unusable zone");
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+    const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+    assert.equal(local.toFormat("HH:mm"), "10:00", "the entry returns to a wall-clock slot");
+    assert.equal(warnings.filter((warning) => warning.includes("unusable")).length, 1);
+
+    scheduler.stop();
+});
+
 test("a resume after a pause in retries restores the whole allowance", async () => {
     let live = false;
     const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });

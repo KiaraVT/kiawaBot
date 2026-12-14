@@ -342,7 +342,9 @@ export class TimedMessagesScheduler {
     }
 
     /**
-     * Arm fresh full intervals after a pause.
+     * Re-arm every entry after a pause.
+     * Wall-anchored entries keep their stored slot and step past it only when the
+     * pause outlasted it, so a timezone change during the pause stays effective.
      *
      * @returns {void}
      */
@@ -356,7 +358,7 @@ export class TimedMessagesScheduler {
             return;
         }
         for (const entry of this.entries) {
-            this.#armEntry(entry, true);
+            this.#armEntryAfterPause(entry);
         }
     }
 
@@ -454,11 +456,12 @@ export class TimedMessagesScheduler {
      * Rebuild every pending wall-clock slot in the current streamer timezone.
      * Call after the timezone changes so the next slot keeps its local label
      * instead of firing at the previous zone's hour.
+     * A paused scheduler stores the rebuilt slot and arms it on resume.
      *
-     * @returns {number} Number of re-armed entries.
+     * @returns {number} Number of re-anchored entries.
      */
     reanchorWallSlots() {
-        if (!this.started || this.stopped || this.paused) {
+        if (!this.started || this.stopped) {
             return 0;
         }
         let rearmed = 0;
@@ -466,13 +469,23 @@ export class TimedMessagesScheduler {
             if (!isWallClockInterval(entry.intervalMinutes) || entry.anchorWallMs === 0) {
                 continue;
             }
-            this.#clearItemTimers(entry);
-            if (this.#scheduleNextWallSlot(entry, entry.intervalMinutes, entry.anchorWallMs)) {
-                rearmed += 1;
+            const nextWallDueMs = this.#nextFutureWallSlot(entry.intervalMinutes, entry.anchorWallMs);
+            if (nextWallDueMs === null) {
+                this.#warnUnusableZone();
+                if (this.paused) {
+                    continue;
+                }
+                this.#clearItemTimers(entry);
+                this.#scheduleInterval(entry, entry.intervalMinutes, true);
                 continue;
             }
-            this.#warnUnusableZone();
-            this.#scheduleInterval(entry, entry.intervalMinutes, true);
+            entry.nextWallDueMs = nextWallDueMs;
+            rearmed += 1;
+            if (this.paused) {
+                continue;
+            }
+            this.#clearItemTimers(entry);
+            this.#scheduleItem(entry, entry.intervalMinutes, nextWallDueMs - this.wallNowMs());
         }
         return rearmed;
     }
@@ -570,6 +583,27 @@ export class TimedMessagesScheduler {
     }
 
     /**
+     * Re-arm one entry after a pause.
+     *
+     * @param {object} entry
+     * @returns {void}
+     */
+    #armEntryAfterPause(entry) {
+        entry.retries = 0;
+        const keepsSlot = isWallClockInterval(entry.intervalMinutes)
+            && entry.nextWallDueMs > 0
+            && entry.anchorWallMs > 0;
+        if (keepsSlot) {
+            this.#clearItemTimers(entry);
+            if (this.#scheduleNextWallSlot(entry, entry.intervalMinutes, entry.nextWallDueMs, true)) {
+                return;
+            }
+            this.#warnUnusableZone();
+        }
+        this.#armEntry(entry, true);
+    }
+
+    /**
      * Arm one item.
      * Intervals of an hour or more keep their local wall-clock slot and use the
      * monotonic clock only for the delay, so a daily post survives DST changes.
@@ -587,18 +621,21 @@ export class TimedMessagesScheduler {
         const firstArm = resetDue || item.nextDueMs === 0;
 
         if (isWallClockInterval(intervalMinutes)) {
-            const anchorWallMs = firstArm ? this.wallNowMs() : item.nextWallDueMs;
-            const nextWallDueMs = this.#addIntervalMinutes(anchorWallMs, intervalMinutes);
+            const baseWallMs = firstArm || item.nextWallDueMs === 0 ? this.wallNowMs() : item.nextWallDueMs;
+            if (firstArm || item.anchorWallMs === 0) {
+                // Record the anchor before converting, so a later re-anchor can
+                // rebuild the cadence even when this zone cannot resolve a slot.
+                item.anchorWallMs = baseWallMs;
+            }
+            const nextWallDueMs = this.#addIntervalMinutes(baseWallMs, intervalMinutes);
             if (nextWallDueMs !== null) {
-                if (firstArm) {
-                    // Keep the untweaked slot so a later zone change can rebuild the cadence.
-                    item.anchorWallMs = anchorWallMs;
-                }
                 item.nextWallDueMs = nextWallDueMs + (firstArm ? this.#pickJitter() : 0);
                 this.#scheduleItem(item, intervalMinutes, item.nextWallDueMs - this.wallNowMs());
                 return;
             }
             this.#warnUnusableZone();
+        } else {
+            item.anchorWallMs = 0;
         }
 
         this.#scheduleInterval(item, intervalMinutes, firstArm);
@@ -616,7 +653,6 @@ export class TimedMessagesScheduler {
         const base = resetDue || item.nextDueMs === 0 ? this.now() : item.nextDueMs;
         const jitter = resetDue ? this.#pickJitter() : 0;
         item.nextWallDueMs = 0;
-        item.anchorWallMs = 0;
         this.#scheduleItem(item, intervalMinutes, base + intervalMinutes * MINUTE_MS + jitter - this.now());
     }
 
@@ -662,32 +698,45 @@ export class TimedMessagesScheduler {
      * @param {object} item
      * @param {number} intervalMinutes
      * @param {number} baseWallMs
+     * @param {boolean} [includeBase] Accept the base itself when it is still ahead.
      * @returns {boolean} false when the streamer timezone cannot resolve a slot.
      */
-    #scheduleNextWallSlot(item, intervalMinutes, baseWallMs) {
-        let nextWallDueMs = baseWallMs;
+    #scheduleNextWallSlot(item, intervalMinutes, baseWallMs, includeBase = false) {
+        const nextWallDueMs = this.#nextFutureWallSlot(intervalMinutes, baseWallMs, includeBase);
+        if (nextWallDueMs === null) {
+            return false;
+        }
+        item.nextWallDueMs = nextWallDueMs;
+        this.#scheduleItem(item, intervalMinutes, nextWallDueMs - this.wallNowMs());
+        return true;
+    }
+
+    /**
+     * Find the first wall slot after now, stepping by whole intervals.
+     * Returns null when the streamer timezone cannot resolve a slot.
+     *
+     * @param {number} intervalMinutes
+     * @param {number} baseWallMs
+     * @param {boolean} [includeBase] Accept the base itself when it is still ahead.
+     * @returns {number | null}
+     */
+    #nextFutureWallSlot(intervalMinutes, baseWallMs, includeBase = false) {
+        if (includeBase && baseWallMs > this.wallNowMs()) {
+            return baseWallMs;
+        }
+        let candidate = baseWallMs;
         for (let step = 0; step < MAX_CATCH_UP_STEPS; step += 1) {
-            nextWallDueMs = this.#addIntervalMinutes(nextWallDueMs, intervalMinutes);
-            if (nextWallDueMs === null) {
-                return false;
+            candidate = this.#addIntervalMinutes(candidate, intervalMinutes);
+            if (candidate === null) {
+                return null;
             }
-            const nowWallMs = this.wallNowMs();
-            if (nextWallDueMs > nowWallMs) {
-                item.nextWallDueMs = nextWallDueMs;
-                this.#scheduleItem(item, intervalMinutes, nextWallDueMs - nowWallMs);
-                return true;
+            if (candidate > this.wallNowMs()) {
+                return candidate;
             }
         }
 
         // The catch-up bound was reached; restart the cadence from now.
-        const nowWallMs = this.wallNowMs();
-        const resynced = this.#addIntervalMinutes(nowWallMs, intervalMinutes);
-        if (resynced === null) {
-            return false;
-        }
-        item.nextWallDueMs = resynced;
-        this.#scheduleItem(item, intervalMinutes, resynced - nowWallMs);
-        return true;
+        return this.#addIntervalMinutes(this.wallNowMs(), intervalMinutes);
     }
 
     /**
