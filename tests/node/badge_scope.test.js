@@ -10,7 +10,9 @@ const {
     setBadgeFetchDefaults,
     setBadgeApiGetRequest,
     BADGE_CACHE_TTL_MS,
-    BADGE_RETRY_MIN_INTERVAL_MS
+    BADGE_RETRY_MIN_INTERVAL_MS,
+    BADGE_STALE_WARNING_MS,
+    BADGE_REQUEST_TIMEOUT_MS
 } = await import("../../Kiara_bot.js");
 
 const CHANNEL_IMAGE = "https://example.test/channel-badge.png";
@@ -26,6 +28,8 @@ function createClock(start = 1000) {
         }
     };
 }
+
+const flushBackground = () => new Promise((resolve) => setImmediate(resolve));
 
 function createFetchers({ channel = [], global = [] } = {}) {
     const calls = { channel: 0, global: 0 };
@@ -140,8 +144,115 @@ test("cached badges reload once the TTL elapses", async () => {
     assert.equal(calls.channel, 1);
 
     clock.advance(1);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    await flushBackground();
     assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, UPDATED_IMAGE);
     assert.equal(calls.channel, 2);
+});
+
+test("a warm lookup resolves while the refresh is still pending", { timeout: 1000 }, async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let hanging = false;
+    let releaseRefresh;
+    const options = {
+        now: clock.now,
+        async channel() {
+            if (!hanging) {
+                return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+            }
+            return new Promise((resolve) => {
+                releaseRefresh = () => resolve([
+                    { set_id: "subscriber", versions: [{ id: "1", image_url_4x: UPDATED_IMAGE }] }
+                ]);
+            });
+        },
+        global: async () => []
+    };
+
+    await getBadgeVersion("subscriber", "1", options);
+    hanging = true;
+    clock.advance(BADGE_CACHE_TTL_MS);
+
+    const staleVersion = await getBadgeVersion("subscriber", "1", options);
+    assert.equal(staleVersion.image_url_4x, CHANNEL_IMAGE);
+
+    releaseRefresh();
+    await flushBackground();
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, UPDATED_IMAGE);
+});
+
+test("freshness is measured from load completion", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let calls = 0;
+    const options = {
+        now: clock.now,
+        async channel() {
+            calls += 1;
+            if (calls === 1) {
+                // the first load takes a full TTL to finish
+                clock.advance(BADGE_CACHE_TTL_MS);
+            }
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        global: async () => []
+    };
+
+    await getBadgeVersion("subscriber", "1", options);
+    assert.equal(calls, 1);
+
+    clock.advance(BADGE_CACHE_TTL_MS - 1);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls, 1);
+
+    clock.advance(1);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    await flushBackground();
+    assert.equal(calls, 2);
+});
+
+test("failed refreshes report snapshot age and warn once when stale", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let failing = false;
+    const options = {
+        now: clock.now,
+        async channel() {
+            if (failing) {
+                throw new Error("badge endpoint down");
+            }
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        global: async () => []
+    };
+
+    await getBadgeVersion("subscriber", "1", options);
+    failing = true;
+    const originalLog = console.log;
+    const logs = [];
+    console.log = (...args) => logs.push(args.join(" "));
+
+    try {
+        clock.advance(BADGE_CACHE_TTL_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        clock.advance(BADGE_STALE_WARNING_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        assert.equal(logs.filter((line) => line.includes("snapshot age")).length, 3);
+        assert.equal(logs.filter((line) => line.includes("older than")).length, 1);
+        assert.equal(logs.some((line) => line.includes("1 in a row")), true);
+    } finally {
+        console.log = originalLog;
+        resetBadgeCache();
+    }
 });
 
 test("failed badge loads retry at the minimum interval", async () => {
@@ -192,12 +303,15 @@ test("a failed refresh keeps serving the cached badge and paces retries", async 
 
     assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
     assert.equal(calls, 2);
+    await flushBackground();
 
     assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
     assert.equal(calls, 2);
+    await flushBackground();
 
     clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
     assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    await flushBackground();
     assert.equal(calls, 3);
 });
 
@@ -295,8 +409,8 @@ test("badge fetch wrappers request their own endpoints and unwrap the response",
     resetBadgeCache();
     setBadgeFetchDefaults();
     const requests = [];
-    setBadgeApiGetRequest(async (method, parameters) => {
-        requests.push([method, parameters]);
+    setBadgeApiGetRequest(async (method, parameters, timeoutMs) => {
+        requests.push([method, parameters, timeoutMs]);
         if (method === "chat/badges") {
             return { data: [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }] };
         }
@@ -312,8 +426,8 @@ test("badge fetch wrappers request their own endpoints and unwrap the response",
     }
 
     assert.deepEqual(requests, [
-        ["chat/badges", { broadcaster_id: BROADCASTER_ID }],
-        ["chat/badges/global", undefined]
+        ["chat/badges", { broadcaster_id: BROADCASTER_ID }, BADGE_REQUEST_TIMEOUT_MS],
+        ["chat/badges/global", undefined, BADGE_REQUEST_TIMEOUT_MS]
     ]);
 });
 

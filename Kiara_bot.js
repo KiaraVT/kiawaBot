@@ -601,12 +601,14 @@ export {
     setBadgeApiGetRequest,
     BADGE_CACHE_TTL_MS,
     BADGE_RETRY_MIN_INTERVAL_MS,
+    BADGE_STALE_WARNING_MS,
+    BADGE_REQUEST_TIMEOUT_MS,
     websockets
 };
 
 
 //send a GET request to the Twitch API
-async function apiGetRequest(method, parameters) {
+async function apiGetRequest(method, parameters, timeoutMs) {
     return authPipeline.withAuthRetry("twitchBroadcaster", "Broadcaster", async () => {
         const requestQueryString = querystring.stringify(parameters);
         const axiosConfig = {
@@ -615,6 +617,9 @@ async function apiGetRequest(method, parameters) {
                 "Client-Id": clientId
             }
         };
+        if (timeoutMs) {
+            axiosConfig.timeout = timeoutMs;
+        }
         const response = await axios.get(TWITCH_API_BASE_URL + "/" + method + "?" + requestQueryString, axiosConfig);
         return response.data;
     });
@@ -700,12 +705,18 @@ let badgesLoaded = false;
 let badgesLoadPromise = null;
 let badgesLoadedAt = 0;
 let badgesLastAttemptAt = null;
+let badgeFailureCount = 0;
+let badgeStaleWarned = false;
 // Incremented on reset so a load started before the reset cannot repopulate the cache.
 let badgeCacheGeneration = 0;
 // Reload badges after this span so mid-stream badge uploads reach the overlay.
 const BADGE_CACHE_TTL_MS = 5 * 60 * 1000;
 // Failed loads retry sooner than the TTL without retrying on every message.
 const BADGE_RETRY_MIN_INTERVAL_MS = 30 * 1000;
+// Warn once when the served snapshot is older than this.
+const BADGE_STALE_WARNING_MS = 30 * 60 * 1000;
+// Bound each badge request so a black-holed call cannot hang forever.
+const BADGE_REQUEST_TIMEOUT_MS = 10 * 1000;
 const monotonicNow = () => performance.now();
 
 /**
@@ -738,7 +749,7 @@ function setBadgeApiGetRequest(requestFn) {
 
 function getChannelBadges(broadcasterID) {
     return new Promise((resolve, reject) => {
-        badgeApiGetRequest("chat/badges", { broadcaster_id: broadcasterID })
+        badgeApiGetRequest("chat/badges", { broadcaster_id: broadcasterID }, BADGE_REQUEST_TIMEOUT_MS)
             .then(data => resolve(data.data))
             .catch(error => reject(error))
     });
@@ -746,7 +757,7 @@ function getChannelBadges(broadcasterID) {
 
 function getGlobalBadges() {
     return new Promise((resolve, reject) => {
-        badgeApiGetRequest("chat/badges/global")
+        badgeApiGetRequest("chat/badges/global", undefined, BADGE_REQUEST_TIMEOUT_MS)
             .then(data => resolve(data.data))
             .catch(error => reject(error))
     });
@@ -769,7 +780,7 @@ function setBadgeFetchDefaults(fetchers = {}) {
     badgeFetchDefaults.global = fetchers.global || defaultGlobalFetcher;
 }
 
-async function loadBadges(channelFetcher, globalFetcher, generation, attemptedAt) {
+async function loadBadges(channelFetcher, globalFetcher, generation, now) {
     const channelBadges = await channelFetcher(broadcasterID);
     const globalBadges = await globalFetcher();
 
@@ -787,7 +798,10 @@ async function loadBadges(channelFetcher, globalFetcher, generation, attemptedAt
     badgesByScope.channel = channelScope;
     badgesByScope.global = globalScope;
     badgesLoaded = true;
-    badgesLoadedAt = attemptedAt;
+    // freshness runs from completion, so a slow load does not eat the TTL
+    badgesLoadedAt = now();
+    badgeFailureCount = 0;
+    badgeStaleWarned = false;
     return true;
 }
 
@@ -801,6 +815,8 @@ function resetBadgeCache() {
     badgesLoadPromise = null;
     badgesLoadedAt = 0;
     badgesLastAttemptAt = null;
+    badgeFailureCount = 0;
+    badgeStaleWarned = false;
     badgeCacheGeneration += 1;
 }
 
@@ -849,6 +865,7 @@ function resolveBadgeVersion(set_id, version_id) {
  */
 async function getBadgeVersion(set_id, version_id, options = {}) {
     const now = options.now || monotonicNow;
+    const warmCache = badgesLoaded;
     if (!badgesLoadPromise) {
         const attemptAt = now();
         if (shouldLoadBadges(attemptAt)) {
@@ -857,9 +874,22 @@ async function getBadgeVersion(set_id, version_id, options = {}) {
             const globalFetcher = options.global || badgeFetchDefaults.global;
             badgesLastAttemptAt = attemptAt;
             // share one in-flight load so concurrent messages do not fetch twice
-            badgesLoadPromise = loadBadges(channelFetcher, globalFetcher, generation, attemptAt)
+            badgesLoadPromise = loadBadges(channelFetcher, globalFetcher, generation, now)
                 .catch((error) => {
-                    console.log("Total failure fetching badges:", error);
+                    badgeFailureCount += 1;
+                    if (!badgesLoaded) {
+                        console.log("Total failure fetching badges:", error);
+                        return;
+                    }
+                    const snapshotAge = Math.round(now() - badgesLoadedAt);
+                    console.log(
+                        `Badge refresh failed (${badgeFailureCount} in a row, snapshot age ${snapshotAge} ms):`,
+                        error
+                    );
+                    if (!badgeStaleWarned && snapshotAge >= BADGE_STALE_WARNING_MS) {
+                        badgeStaleWarned = true;
+                        console.log(`Serving a badge snapshot older than ${BADGE_STALE_WARNING_MS} ms`);
+                    }
                 })
                 .finally(() => {
                     if (generation === badgeCacheGeneration) {
@@ -868,7 +898,8 @@ async function getBadgeVersion(set_id, version_id, options = {}) {
                 });
         }
     }
-    if (badgesLoadPromise) {
+    // a warm cache answers immediately; the refresh finishes in the background
+    if (badgesLoadPromise && !warmCache) {
         await badgesLoadPromise;
     }
     const version = resolveBadgeVersion(set_id, version_id);
