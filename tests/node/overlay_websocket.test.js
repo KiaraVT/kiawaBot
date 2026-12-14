@@ -8,6 +8,7 @@ import { WebSocket } from "ws";
 import {
     ensureWebSocketServer,
     rejectChatWidget,
+    resetRejectedOriginLog,
     sendToAllChatWidgets,
     sweepStaleChatWidgets,
     websockets
@@ -62,6 +63,7 @@ async function connectClient(handshake = {}) {
  * @param {string} origin
  */
 async function expectRejectedOrigin(origin) {
+    resetRejectedOriginLog();
     const warnings = [];
     const originalWarn = console.warn;
     console.warn = (...args) => warnings.push(args.join(" "));
@@ -76,6 +78,29 @@ async function expectRejectedOrigin(origin) {
         warnings.some((warning) => warning.includes(origin)),
         "the refused origin is logged for the operator"
     );
+}
+
+/**
+ * Opens a raw TCP connection and sends an upgrade for the given origin without reading the reply.
+ * @param {string | null} origin
+ * @returns {Promise<net.Socket>}
+ */
+async function rawUpgrade(origin) {
+    const socket = net.connect(overlayPort, "127.0.0.1");
+    socket.on("error", () => {});
+    await once(socket, "connect");
+    socket.write([
+        "GET / HTTP/1.1",
+        `Host: 127.0.0.1:${overlayPort}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}`,
+        "Sec-WebSocket-Version: 13",
+        ...(origin === null ? [] : [`Origin: ${origin}`]),
+        "",
+        ""
+    ].join("\r\n"));
+    return socket;
 }
 
 /**
@@ -340,6 +365,61 @@ test("the default allowlist accepts the dashboard origin, local file sources, an
 test("a foreign origin is rejected on the upgrade", async () => {
     await resetRegistry();
     await expectRejectedOrigin("https://evil.example");
+});
+
+test("a refused-origin socket that never closes is destroyed", async () => {
+    await restartServer({ rejectUpgradeTimeoutMs: 50 });
+
+    try {
+        const socket = await rawUpgrade("https://evil.example");
+        await once(socket, "data");
+        assert.equal(socket.destroyed, false, "the refusal is written before the socket goes away");
+        await waitFor(() => socket.destroyed, "the refused socket to be destroyed");
+    } finally {
+        await restartServer();
+    }
+});
+
+test("repeated refusals of the same origin log once", async () => {
+    resetRejectedOriginLog();
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
+    try {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            const socket = await rawUpgrade("https://evil.example");
+            await once(socket, "data");
+            socket.destroy();
+        }
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(
+        warnings.filter((warning) => warning.includes("https://evil.example")).length,
+        1,
+        "one origin warns once per interval"
+    );
+});
+
+test("an overlong refused origin is truncated in the log", async () => {
+    resetRejectedOriginLog();
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
+    const prefix = "[WebSocket] Rejected upgrade from origin ";
+    let socket;
+    try {
+        socket = await rawUpgrade(`https://evil.example/${"a".repeat(300)}`);
+        await once(socket, "data");
+    } finally {
+        console.warn = originalWarn;
+        socket?.destroy();
+    }
+    const line = warnings.find((warning) => warning.startsWith(prefix));
+    assert.ok(line, "the refused origin is logged");
+    const loggedOrigin = line.slice(prefix.length);
+    assert.equal(loggedOrigin.length, 203, "the log keeps 200 characters and an ellipsis");
+    assert.ok(loggedOrigin.endsWith("..."), "the cut is marked");
 });
 
 test("the origin allowlist environment override replaces the defaults", async () => {

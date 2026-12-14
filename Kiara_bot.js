@@ -610,7 +610,8 @@ export {
     ensureWebSocketServer,
     sendToAllChatWidgets,
     sweepStaleChatWidgets,
-    rejectChatWidget
+    rejectChatWidget,
+    resetRejectedOriginLog
 };
 
 
@@ -1355,9 +1356,16 @@ const OVERLAY_REJECT_CLOSE_TIMEOUT_MS = 5000;
 const OVERLAY_ORIGINS_ENV = 'OVERLAY_ALLOWED_ORIGINS';
 // Bind failures a supervisor restart can still fix.
 const OVERLAY_FATAL_SERVER_ERROR_CODES = Object.freeze(['EADDRINUSE', 'EACCES']);
+// Bounds a refusal so a peer that never closes cannot hold a socket until the OS timeout.
+const OVERLAY_REJECT_UPGRADE_TIMEOUT_MS = 5000;
+const OVERLAY_ORIGIN_LOG_MAX_CHARS = 200;
+const OVERLAY_ORIGIN_LOG_MAX_ENTRIES = 128;
+const OVERLAY_ORIGIN_LOG_INTERVAL_MS = 60 * 1000;
 // Bare hosts. The IPv6 literal is bracketed when an origin is built.
 const LOOPBACK_ORIGIN_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '::1']);
 let overlayHeartbeatTimer = null;
+// Refused origins already warned about, in insertion order so the table stays bounded.
+const rejectedOriginLog = new Map();
 
 /**
  * Brackets an IPv6 host for use inside an origin.
@@ -1452,12 +1460,17 @@ function isOriginAllowed(origin, allowedOrigins) {
 
 /**
  * Answers a refused upgrade with an explicit 403 before the WebSocket handshake completes.
+ * The refusal is bounded: a peer that never reads or closes would otherwise hold the socket open until the OS gives up.
  * @param {import("node:net").Socket} tcpSocket
  * @param {string} message
+ * @param {number} timeoutMs
  */
-function rejectUpgrade(tcpSocket, message) {
+function rejectUpgrade(tcpSocket, message, timeoutMs) {
     tcpSocket.on('error', (error) => {
         console.debug('[WebSocket] Rejected upgrade socket error:', error.message);
+    });
+    tcpSocket.setTimeout(timeoutMs, () => {
+        tcpSocket.destroy();
     });
     tcpSocket.end([
         'HTTP/1.1 403 Forbidden',
@@ -1470,6 +1483,56 @@ function rejectUpgrade(tcpSocket, message) {
 }
 
 /**
+ * Cuts an attacker-supplied origin down to a log-safe length.
+ * @param {string} origin
+ * @returns {string}
+ */
+function truncateOrigin(origin) {
+    const text = String(origin).replace(/[\r\n]+/g, ' ');
+    if (text.length <= OVERLAY_ORIGIN_LOG_MAX_CHARS) {
+        return text;
+    }
+    return `${text.slice(0, OVERLAY_ORIGIN_LOG_MAX_CHARS)}...`;
+}
+
+/**
+ * Records a refused origin while keeping the table bounded by insertion order.
+ * @param {string} origin
+ * @param {{lastLoggedAt: number, suppressed: number}} entry
+ */
+function rememberRejectedOrigin(origin, entry) {
+    if (rejectedOriginLog.size >= OVERLAY_ORIGIN_LOG_MAX_ENTRIES) {
+        rejectedOriginLog.delete(rejectedOriginLog.keys().next().value);
+    }
+    rejectedOriginLog.set(origin, entry);
+}
+
+/**
+ * Warns about a refused origin once per interval instead of once per attempt.
+ * A refused upgrade is cheap to retry, so an unbounded warning per attempt grows the log at the caller's rate.
+ * @param {string} origin
+ */
+function logRejectedOrigin(origin) {
+    const text = truncateOrigin(origin);
+    const now = Date.now();
+    const previous = rejectedOriginLog.get(text);
+    if (!previous) {
+        rememberRejectedOrigin(text, { lastLoggedAt: now, suppressed: 0 });
+        console.warn(`[WebSocket] Rejected upgrade from origin ${text}`);
+        return;
+    }
+    if (now - previous.lastLoggedAt < OVERLAY_ORIGIN_LOG_INTERVAL_MS) {
+        previous.suppressed += 1;
+        return;
+    }
+    console.warn(
+        `[WebSocket] Rejected upgrade from origin ${text} (repeated ${previous.suppressed + 1} more times)`
+    );
+    previous.lastLoggedAt = now;
+    previous.suppressed = 0;
+}
+
+/**
  * Drops an overlay client from the broadcast registry.
  * @param {import("ws").WebSocket} connection
  */
@@ -1478,6 +1541,13 @@ function removeChatWidget(connection) {
     if (index !== -1) {
         websockets.splice(index, 1);
     }
+}
+
+/**
+ * Forgets which refused origins were already logged, so the next refusal warns again at once.
+ */
+function resetRejectedOriginLog() {
+    rejectedOriginLog.clear();
 }
 
 /**
@@ -1586,6 +1656,7 @@ function sweepStaleChatWidgets() {
  *     maxPayload?: number,
  *     maxBufferedBytes?: number,
  *     rejectCloseTimeoutMs?: number,
+ *     rejectUpgradeTimeoutMs?: number,
  *     exitOnServerError?: boolean
  * }} [options]
  * @returns {import("node:http").Server}
@@ -1599,6 +1670,7 @@ function ensureWebSocketServer(options = {}) {
         const maxPayload = options.maxPayload ?? OVERLAY_MAX_PAYLOAD_BYTES;
         const maxBufferedBytes = options.maxBufferedBytes ?? OVERLAY_MAX_BUFFERED_BYTES;
         const rejectCloseTimeoutMs = options.rejectCloseTimeoutMs ?? OVERLAY_REJECT_CLOSE_TIMEOUT_MS;
+        const rejectUpgradeTimeoutMs = options.rejectUpgradeTimeoutMs ?? OVERLAY_REJECT_UPGRADE_TIMEOUT_MS;
         const exitOnServerError = options.exitOnServerError ?? isMainModule;
 
         if (allowedOrigins.includes('*')) {
@@ -1621,8 +1693,8 @@ function ensureWebSocketServer(options = {}) {
             const origin = request.headers.origin;
             if (!isOriginAllowed(origin, allowedOrigins)) {
                 // The browser only shows a blank widget, so name the origin an operator must allowlist.
-                console.warn(`[WebSocket] Rejected upgrade from origin ${origin}`);
-                rejectUpgrade(tcpSocket, 'Origin not allowed');
+                logRejectedOrigin(origin);
+                rejectUpgrade(tcpSocket, 'Origin not allowed', rejectUpgradeTimeoutMs);
                 return;
             }
             runningWebSocketServer.handleUpgrade(request, tcpSocket, head, (connection) => {
