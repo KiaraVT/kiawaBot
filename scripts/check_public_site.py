@@ -18,13 +18,18 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SITE = REPOSITORY_ROOT / "site"
+SCHEMA_PATH = Path(__file__).resolve().parent / "public_site_schema.json"
 
-SNAPSHOT_VERSION = 1
-MAX_QUOTES = 500
-MAX_QUOTE_TEXT_LENGTH = 500
-MAX_NAME_LENGTH = 100
-MAX_TOP_STREAKS = 10
-MAX_SNAPSHOT_BYTES = 256 * 1024
+# Limits and field sets are shared with scripts/export_public_site.mjs through
+# the schema file so the producer and the checker cannot drift apart.
+SCHEMA = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+SNAPSHOT_VERSION = SCHEMA["version"]
+LIMITS = SCHEMA["limits"]
+MAX_QUOTES = LIMITS["maxQuotes"]
+MAX_QUOTE_TEXT_LENGTH = LIMITS["maxQuoteText"]
+MAX_NAME_LENGTH = LIMITS["maxName"]
+MAX_TOP_STREAKS = LIMITS["maxTopStreaks"]
+MAX_SNAPSHOT_BYTES = LIMITS["maxSnapshotBytes"]
 
 FONT_FILES = (
     "fonts/LibreFranklin.woff2",
@@ -47,12 +52,7 @@ ASCII_FILES = ("index.html", "styles.css", "app.js", "favicon.svg", *FONT_FILES[
 FORBIDDEN_CLIENT_TOKENS = ("innerHTML", "new RegExp", "javascript:")
 
 ALLOWED_SNAPSHOT_FIELDS = {
-    "root": frozenset({"version", "generatedAt", "quotes", "stats"}),
-    "quote": frozenset({"id", "text", "speaker"}),
-    "stats": frozenset({"quoteCount", "streaks"}),
-    "streaks": frozenset({"trackedViewers", "topCurrent", "topBest"}),
-    "current": frozenset({"rank", "displayName", "streak"}),
-    "best": frozenset({"rank", "displayName", "bestStreak"}),
+    key: frozenset(value) for key, value in SCHEMA["fields"].items()
 }
 
 ISO_UTC_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$")

@@ -8,6 +8,10 @@ import {
     MAX_NAME_LENGTH,
     MAX_QUOTES,
     MAX_QUOTE_TEXT_LENGTH,
+    MAX_SNAPSHOT_BYTES,
+    MAX_TOP_STREAKS,
+    SNAPSHOT_VERSION,
+    assertSnapshotFits,
     buildPublicSnapshot,
     main
 } from "../../scripts/export_public_site.mjs";
@@ -124,6 +128,33 @@ test("rejects an invalid generatedAt date", () => {
         () => buildPublicSnapshot({ quotes, streaks: {}, generatedAt: "2026-12-13" }),
         /generatedAt/
     );
+});
+
+test("accepts a snapshot at the publish caps and rejects an oversized one", () => {
+    const quotes = [];
+    for (let id = 1; id <= MAX_QUOTES; id += 1) {
+        quotes.push(quote(id, "a".repeat(MAX_QUOTE_TEXT_LENGTH), "b".repeat(MAX_NAME_LENGTH)));
+    }
+    const snapshot = snapshotOf(quotesStore(...quotes), {});
+    assert.equal(snapshot.quotes.length, MAX_QUOTES);
+    assert.doesNotThrow(() => assertSnapshotFits(snapshot));
+
+    const padded = {
+        ...snapshot,
+        quotes: snapshot.quotes.map((entry) => ({ ...entry, text: entry.text.repeat(2) }))
+    };
+    assert.throws(() => assertSnapshotFits(padded), /limit/);
+});
+
+test("limits match the shared schema", () => {
+    const schemaUrl = new URL("../../scripts/public_site_schema.json", import.meta.url);
+    const schema = JSON.parse(fs.readFileSync(schemaUrl, "utf8"));
+    assert.equal(SNAPSHOT_VERSION, schema.version);
+    assert.equal(MAX_QUOTES, schema.limits.maxQuotes);
+    assert.equal(MAX_QUOTE_TEXT_LENGTH, schema.limits.maxQuoteText);
+    assert.equal(MAX_NAME_LENGTH, schema.limits.maxName);
+    assert.equal(MAX_TOP_STREAKS, schema.limits.maxTopStreaks);
+    assert.equal(MAX_SNAPSHOT_BYTES, schema.limits.maxSnapshotBytes);
 });
 
 test("ranks current and best streaks with a name tie-break", () => {

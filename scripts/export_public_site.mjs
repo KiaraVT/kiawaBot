@@ -8,13 +8,21 @@ import { writeJsonFileAtomicSync } from "../fileUtils.js";
  * Build a public, GitHub Pages safe snapshot from private bot stores.
  * Private fields such as Twitch user ids, timestamps, categories and
  * subscription state never reach the snapshot.
+ *
+ * Limits live in public_site_schema.json and are shared with
+ * scripts/check_public_site.py so the producer and the checker agree.
  */
 
-export const SNAPSHOT_VERSION = 1;
-export const MAX_QUOTES = 500;
-export const MAX_QUOTE_TEXT_LENGTH = 500;
-export const MAX_NAME_LENGTH = 100;
-export const MAX_TOP_STREAKS = 10;
+const SCHEMA = JSON.parse(
+    fs.readFileSync(new URL("./public_site_schema.json", import.meta.url), "utf8")
+);
+
+export const SNAPSHOT_VERSION = SCHEMA.version;
+export const MAX_QUOTES = SCHEMA.limits.maxQuotes;
+export const MAX_QUOTE_TEXT_LENGTH = SCHEMA.limits.maxQuoteText;
+export const MAX_NAME_LENGTH = SCHEMA.limits.maxName;
+export const MAX_TOP_STREAKS = SCHEMA.limits.maxTopStreaks;
+export const MAX_SNAPSHOT_BYTES = SCHEMA.limits.maxSnapshotBytes;
 export const DEFAULT_QUOTES_PATH = "data/quotes.json";
 export const DEFAULT_STREAKS_PATH = "data/streaks.json";
 export const DEFAULT_OUTPUT_PATH = "site/data/public.json";
@@ -142,6 +150,32 @@ function resolveInsideRoot(root, value, label) {
     return resolved;
 }
 
+/**
+ * Serialize a snapshot exactly as the writer does, including the final newline.
+ * @param {object} snapshot
+ * @returns {string}
+ */
+export function serializeSnapshot(snapshot) {
+    return `${JSON.stringify(snapshot, null, 2)}\n`;
+}
+
+/**
+ * Fail when the rendered snapshot would exceed the published byte ceiling.
+ * @param {object} snapshot
+ */
+export function assertSnapshotFits(snapshot) {
+    const bytes = Buffer.byteLength(serializeSnapshot(snapshot));
+    if (bytes > MAX_SNAPSHOT_BYTES) {
+        throw new Error(`snapshot is ${bytes} bytes and the limit is ${MAX_SNAPSHOT_BYTES}`);
+    }
+}
+
+/**
+ * Read and parse a JSON store, reporting which store failed.
+ * @param {string} filePath
+ * @param {string} label
+ * @returns {unknown}
+ */
 function readJsonStore(filePath, label) {
     let text;
     try {
@@ -156,6 +190,11 @@ function readJsonStore(filePath, label) {
     }
 }
 
+/**
+ * Map command line arguments onto options, rejecting unknown flags.
+ * @param {string[]} argv
+ * @returns {{ root: string, quotes: string, streaks: string, out: string }}
+ */
 function parseArguments(argv) {
     const options = {
         root: REPOSITORY_ROOT,
@@ -202,6 +241,7 @@ export function main(argv = []) {
             quotes: readJsonStore(quotesPath, "quotes"),
             streaks: readJsonStore(streaksPath, "streak")
         });
+        assertSnapshotFits(snapshot);
 
         fs.mkdirSync(path.dirname(outputPath), { recursive: true });
         writeJsonFileAtomicSync(outputPath, snapshot, { spaces: 2, EOL: "\n" });

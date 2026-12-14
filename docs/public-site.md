@@ -24,12 +24,19 @@ timestamps, timezone, and stream session state stay private.
 Run `npm run export:public` on the trusted bot host. The export reads `data/quotes.json` and
 `data/streaks.json` and writes `site/data/public.json`.
 
+`site/data/public.json` is a committed artifact. The `.gitignore` rule `data/` covers the
+runtime stores, so the rules `!site/data/` and `!site/data/public.json` keep the snapshot
+tracked. `tests/test_check_public_site.py` fails when the file is untracked, because a local
+copy otherwise masks the defect.
+
 The export refuses to write when a store is missing or malformed, so a broken store never
 publishes half a snapshot. Paths can be overridden with `--quotes`, `--streaks`, `--out`, and
 `--root`. Every path must resolve inside the repository root.
 
 Publishing caps are `MAX_QUOTES` at 500 newest quotes, 500 characters of quote text, 100
-characters of a name, and ten rows per streak board.
+characters of a name, ten rows per streak board, and 384 KiB of snapshot. The caps and the
+allowed field sets live in `scripts/public_site_schema.json`, which the exporter and the
+checker both read.
 
 ## Review And Publish
 

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "limits": {
+    "maxQuotes": 500,
+    "maxQuoteText": 500,
+    "maxName": 100,
+    "maxTopStreaks": 10,
+    "maxSnapshotBytes": 393216
+  },
+  "fields": {
+    "root": ["version", "generatedAt", "quotes", "stats"],
+    "quote": ["id", "text", "speaker"],
+    "stats": ["quoteCount", "streaks"],
+    "streaks": ["trackedViewers", "topCurrent", "topBest"],
+    "current": ["rank", "displayName", "streak"],
+    "best": ["rank", "displayName", "bestStreak"]
+  }
+}

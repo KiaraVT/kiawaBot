@@ -1,11 +1,22 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.check_public_site import main, validate_site
+from scripts.check_public_site import (
+    MAX_NAME_LENGTH,
+    MAX_QUOTES,
+    MAX_QUOTE_TEXT_LENGTH,
+    MAX_SNAPSHOT_BYTES,
+    MAX_TOP_STREAKS,
+    SCHEMA_PATH,
+    SNAPSHOT_VERSION,
+    main,
+    validate_site,
+)
 
 VALID_INDEX = """<!DOCTYPE html>
 <html lang="en">
@@ -103,6 +114,27 @@ class PublicSiteCheckTestCase(unittest.TestCase):
     def test_repository_site_passes(self) -> None:
         repository_site = Path(__file__).resolve().parent.parent / "site"
         self.assertEqual(validate_site(repository_site), [])
+
+    def test_repository_snapshot_is_tracked(self) -> None:
+        """A working-tree copy masks an ignored artifact on a clean checkout."""
+        repository_root = Path(__file__).resolve().parent.parent
+        tracked = subprocess.run(
+            ["git", "ls-files", "--", "site/data/public.json"],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(tracked.stdout.strip(), "site/data/public.json")
+
+        ignored = subprocess.run(
+            ["git", "check-ignore", "--no-index", "--", "site/data/public.json"],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ignored.returncode, 1, f"snapshot is ignored: {ignored.stderr}")
 
     def test_missing_required_file_fails(self) -> None:
         (self.site / "fonts" / "Cousine-Bold.woff2").unlink()
@@ -262,10 +294,29 @@ class PublicSiteCheckTestCase(unittest.TestCase):
     def test_snapshot_size_capped(self) -> None:
         snapshot = valid_snapshot()
         snapshot["quotes"] = [
-            {"id": index, "text": "a" * 500, "speaker": None} for index in range(1, 500)
+            {"id": index, "text": "a" * 500, "speaker": None} for index in range(1, 801)
         ]
         write_snapshot(self.site, snapshot)
         self.assertTrue(any("public.json" in item for item in self.failures()))
+
+    def test_maximal_publishable_snapshot_passes(self) -> None:
+        snapshot = valid_snapshot()
+        snapshot["quotes"] = [
+            {"id": index, "text": "a" * 500, "speaker": "b" * 100}
+            for index in range(1, 501)
+        ]
+        snapshot["stats"]["quoteCount"] = 500
+        write_snapshot(self.site, snapshot)
+        self.assertEqual(self.failures(), [])
+
+    def test_limits_match_the_shared_schema(self) -> None:
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(MAX_QUOTES, schema["limits"]["maxQuotes"])
+        self.assertEqual(MAX_QUOTE_TEXT_LENGTH, schema["limits"]["maxQuoteText"])
+        self.assertEqual(MAX_NAME_LENGTH, schema["limits"]["maxName"])
+        self.assertEqual(MAX_TOP_STREAKS, schema["limits"]["maxTopStreaks"])
+        self.assertEqual(MAX_SNAPSHOT_BYTES, schema["limits"]["maxSnapshotBytes"])
+        self.assertEqual(SNAPSHOT_VERSION, schema["version"])
 
     def test_inner_html_use_fails(self) -> None:
         (self.site / "app.js").write_text(
