@@ -972,13 +972,28 @@ function serverBoop(user_id, duration, reason) {
     });
 }
 
+let postMessageOverride = null;
+
 function postMessage(user_id, message) {
+    if (postMessageOverride) {
+        return postMessageOverride(user_id, message);
+    }
     return apiPostRequestBot('chat/messages', { broadcaster_id: broadcasterID, sender_id: user_id, message: message })
         .then(data => ({ ok: true, data }))
         .catch(error => {
             console.error('[Bot] Failed to send chat message:', formatAxiosError(error));
             return { ok: false, error: formatAxiosError(error) };
         });
+}
+
+/**
+ * Replace the outbound chat send, so tests can observe chat text without the API.
+ *
+ * @param {((user_id: string, message: string) => unknown) | null} handler
+ * @returns {void}
+ */
+export function setPostMessageOverride(handler) {
+    postMessageOverride = handler;
 }
 
 //handle changes to the status of the auth-data file

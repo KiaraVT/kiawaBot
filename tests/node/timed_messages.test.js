@@ -6,6 +6,10 @@ import test from "node:test";
 import { DateTime } from "luxon";
 
 import {
+    getStreamerTimezone,
+    setStreamerTimezone
+} from "../../timeUtils.js";
+import {
     DEFAULT_ACTIVITY_WINDOW_MINUTES,
     FALLBACK_COMMANDS,
     MAX_INTERVAL_MINUTES,
@@ -163,6 +167,36 @@ test("parseActivityWindowMinutes accepts positive integers and warns on invalid 
     assert.equal(warnings.length, 5);
 });
 
+test("resolveCommandPath keeps the test list inside the temporary root", () => {
+    const previousListPath = process.env.COMMAND_LIST_PATH;
+    const previousEnvironment = process.env.NODE_ENV;
+    try {
+        process.env.COMMAND_LIST_PATH = path.join(process.cwd(), "outside-command-list.json");
+        assert.throws(() => kiaraBot.resolveCommandPath(), /temporary directory/);
+
+        process.env.NODE_ENV = "development";
+        const originalWarn = console.warn;
+        const warnings = [];
+        console.warn = (message) => warnings.push(String(message));
+        try {
+            assert.equal(kiaraBot.resolveCommandPath(), "./data/command_List.json");
+        } finally {
+            console.warn = originalWarn;
+        }
+        assert.equal(warnings.some((warning) => warning.includes("Ignoring COMMAND_LIST_PATH")), true);
+
+        process.env.NODE_ENV = "test";
+        process.env.COMMAND_LIST_PATH = previousListPath;
+        assert.equal(kiaraBot.resolveCommandPath(), path.resolve(COMMAND_FILE));
+
+        process.env.COMMAND_LIST_PATH = "";
+        assert.equal(kiaraBot.resolveCommandPath(), "./data/command_List.json");
+    } finally {
+        process.env.COMMAND_LIST_PATH = previousListPath;
+        process.env.NODE_ENV = previousEnvironment;
+    }
+});
+
 test("load keeps the first duplicate and skips unusable records with a warning", async () => {
     const { scheduler, warnings } = createScheduler();
     const result = await scheduler.start([
@@ -207,6 +241,35 @@ test("an injected fallback interval replaces the built-in one", async () => {
     assert.deepEqual(posted, [FALLBACK_COMMANDS[0], FALLBACK_COMMANDS[1]]);
 
     scheduler.stop();
+});
+
+test("start falls back to the rotation when the command list cannot be read", async () => {
+    const failures = [
+        {
+            name: "a failed read",
+            readRecords: async () => { throw new Error("boom"); },
+            warning: "Could not read the command list"
+        },
+        {
+            name: "a non-array read",
+            readRecords: async () => ({ tags: [] }),
+            warning: "not an array"
+        }
+    ];
+
+    for (const { name, readRecords, warning } of failures) {
+        const { scheduler, timers, posted, warnings } = createScheduler({ readRecords });
+        const result = await scheduler.start();
+
+        assert.equal(result.usedFallback, true, name);
+        assert.deepEqual(result.entries, [], name);
+        assert.equal(warnings.some((message) => message.includes(warning)), true, name);
+
+        timers.advance(20 * MINUTE_MS);
+        assert.deepEqual(posted, [FALLBACK_COMMANDS[0]], name);
+
+        scheduler.stop();
+    }
 });
 
 test("an entry posts only while chat activity is fresh", async () => {
@@ -435,6 +498,26 @@ test("an entry armed in an unusable zone re-anchors once the zone resolves", asy
     scheduler.stop();
 });
 
+test("an unusable zone warns once and falls back to elapsed time", async () => {
+    const { scheduler, timers, posted, warnings } = createScheduler({ zone: () => "Not/AZone" });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    const unusableWarnings = () => warnings.filter((warning) => warning.includes("unusable"));
+    assert.equal(unusableWarnings().length, 1);
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"], "the interval still elapses without a zone");
+
+    assert.equal(scheduler.reanchorWallSlots(), 0);
+    assert.equal(unusableWarnings().length, 1, "a re-anchor must not repeat the warning");
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, ["links", "links"]);
+    assert.equal(unusableWarnings().length, 1, "later arms must not repeat the warning");
+
+    scheduler.stop();
+});
+
 test("a resume after a pause in retries restores the whole allowance", async () => {
     let live = false;
     const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });
@@ -483,7 +566,7 @@ test("near-simultaneous posts are spaced by the minimum gap", async () => {
     scheduler.stop();
 });
 
-test("the pending queue is bounded and overflow drops with a warning", async () => {
+test("the pending queue is bounded by arrival order and overflow drops the newest", async () => {
     const { scheduler, timers, posted, warnings } = createScheduler();
     const records = [];
     for (let index = 0; index <= MAX_QUEUE_LENGTH + 1; index += 1) {
@@ -492,13 +575,14 @@ test("the pending queue is bounded and overflow drops with a warning", async () 
 
     await scheduler.start(records);
     timers.advance(10 * MINUTE_MS);
-    assert.equal(posted.length, 1);
 
     for (let index = 0; index < MAX_QUEUE_LENGTH; index += 1) {
         timers.advance(GAP_MS);
     }
-    assert.equal(posted.length, MAX_QUEUE_LENGTH + 1);
-    assert.equal(warnings.some((warning) => warning.includes("queue is full")), true);
+
+    const keptTags = records.slice(0, MAX_QUEUE_LENGTH + 1).map((record) => record.Tag);
+    assert.deepEqual(posted, keptTags, "the queue drains in arrival order");
+    assert.equal(warnings.some((warning) => warning.includes(`Post for "!tag${MAX_QUEUE_LENGTH + 1}" dropped`)), true);
 
     scheduler.stop();
 });
@@ -632,6 +716,203 @@ test("a poll tick leaves the streak state and its warning alone", async () => {
     }
 });
 
+test("a broadcaster !timeradd reaches chat with the command response", async () => {
+    const scheduler = kiaraBot.timedMessagesScheduler;
+    const timers = createFakeTimers();
+    const originalTiming = {
+        now: scheduler.now,
+        wallNowMs: scheduler.wallNowMs,
+        setTimeoutFn: scheduler.setTimeoutFn,
+        clearTimeoutFn: scheduler.clearTimeoutFn,
+        random: scheduler.random
+    };
+    const sent = [];
+    const replies = [];
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "links", Response: "Links here", Timer: "No" }
+    ], null, 2));
+
+    kiaraBot.setPostMessageOverride((userId, message) => {
+        sent.push(message);
+        return Promise.resolve({ ok: true, data: {} });
+    });
+    kiaraBot.setStreamLive(true);
+    try {
+        scheduler.now = () => timers.clock.value;
+        scheduler.wallNowMs = timers.wallNowMs;
+        scheduler.setTimeoutFn = timers.setTimeoutFn;
+        scheduler.clearTimeoutFn = timers.clearTimeoutFn;
+        scheduler.random = () => 0;
+        await scheduler.start([]);
+
+        await kiaraBot.handleChatMessage({
+            chatter_user_id: "broadcaster",
+            chatter_user_name: "broadcaster",
+            chatter_user_login: "broadcaster",
+            message: { text: "!timeradd links 1" },
+            badges: [{ set_id: "broadcaster", id: "1" }]
+        }, undefined, { notify: (message) => replies.push(message) });
+
+        assert.equal(replies.at(-1), "@broadcaster !links: every 1 min.");
+        assert.deepEqual(scheduler.list(), [{ tag: "links", intervalMinutes: 1 }]);
+
+        timers.advance(MINUTE_MS);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(sent, ["Links here"], "the armed entry posts the stored response");
+    } finally {
+        scheduler.now = originalTiming.now;
+        scheduler.wallNowMs = originalTiming.wallNowMs;
+        scheduler.setTimeoutFn = originalTiming.setTimeoutFn;
+        scheduler.clearTimeoutFn = originalTiming.clearTimeoutFn;
+        scheduler.random = originalTiming.random;
+        kiaraBot.setPostMessageOverride(null);
+        kiaraBot.setStreamLive(false);
+    }
+});
+
+test("event mode pauses the armed entries and resume re-arms them", async () => {
+    const scheduler = kiaraBot.timedMessagesScheduler;
+    const timers = createFakeTimers();
+    const originalTiming = {
+        now: scheduler.now,
+        wallNowMs: scheduler.wallNowMs,
+        setTimeoutFn: scheduler.setTimeoutFn,
+        clearTimeoutFn: scheduler.clearTimeoutFn,
+        random: scheduler.random
+    };
+    const replies = [];
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "links", Response: "Links here", Timer: "No" }
+    ], null, 2));
+
+    const broadcasterMessage = (text) => ({
+        chatter_user_id: "broadcaster",
+        chatter_user_name: "broadcaster",
+        chatter_user_login: "broadcaster",
+        message: { text },
+        badges: [{ set_id: "broadcaster", id: "1" }]
+    });
+
+    kiaraBot.setStreamLive(true);
+    try {
+        scheduler.now = () => timers.clock.value;
+        scheduler.wallNowMs = timers.wallNowMs;
+        scheduler.setTimeoutFn = timers.setTimeoutFn;
+        scheduler.clearTimeoutFn = timers.clearTimeoutFn;
+        scheduler.random = () => 0;
+        await scheduler.start([]);
+
+        await kiaraBot.handleChatMessage(broadcasterMessage("!timeradd links 1"), undefined, {
+            notify: (message) => replies.push(message)
+        });
+        assert.equal(timers.pending(), 1);
+
+        await kiaraBot.handleChatMessage(broadcasterMessage("!eventon"), undefined, {
+            notify: (message) => replies.push(message)
+        });
+        assert.equal(kiaraBot.eventModeState.isEnabled(), true);
+        assert.equal(timers.pending(), 0, "event mode must clear the entry timer");
+        assert.equal(timers.advance(5 * MINUTE_MS), undefined);
+        assert.equal(timers.pending(), 0, "nothing re-arms while event mode holds");
+
+        await kiaraBot.handleChatMessage(broadcasterMessage("!eventoff"), undefined, {
+            notify: (message) => replies.push(message)
+        });
+        assert.equal(kiaraBot.eventModeState.isEnabled(), false);
+        assert.equal(timers.pending(), 1, "the entry must arm again after event mode");
+        assert.deepEqual(scheduler.list(), [{ tag: "links", intervalMinutes: 1 }]);
+        assert.equal(replies.at(-1), "Event mode OFF kiawaYay");
+    } finally {
+        scheduler.now = originalTiming.now;
+        scheduler.wallNowMs = originalTiming.wallNowMs;
+        scheduler.setTimeoutFn = originalTiming.setTimeoutFn;
+        scheduler.clearTimeoutFn = originalTiming.clearTimeoutFn;
+        scheduler.random = originalTiming.random;
+        kiaraBot.eventModeState.setEnabled(false);
+        kiaraBot.setStreamLive(false);
+    }
+});
+
+test("a broadcaster !settimezone re-anchors the pending timer slot", async () => {
+    const scheduler = kiaraBot.timedMessagesScheduler;
+    const timers = createFakeTimers(Date.UTC(2026, 0, 1, 0, 0, 0));
+    const originalTiming = {
+        now: scheduler.now,
+        wallNowMs: scheduler.wallNowMs,
+        setTimeoutFn: scheduler.setTimeoutFn,
+        clearTimeoutFn: scheduler.clearTimeoutFn,
+        random: scheduler.random
+    };
+    const originalInfo = console.info;
+    const replies = [];
+    const infos = [];
+    const sent = [];
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "links", Response: "Links here", Timer: "No" }
+    ], null, 2));
+
+    // The handler writes the zone to the streak file; keep the next test independent.
+    const previousZone = getStreamerTimezone();
+
+    const broadcasterMessage = (text) => ({
+        chatter_user_id: "broadcaster",
+        chatter_user_name: "broadcaster",
+        chatter_user_login: "broadcaster",
+        message: { text },
+        badges: [{ set_id: "broadcaster", id: "1" }]
+    });
+
+    setStreamerTimezone("UTC");
+    kiaraBot.setStreamLive(true);
+    kiaraBot.setPostMessageOverride((userId, message) => {
+        sent.push(message);
+        return Promise.resolve({ ok: true, data: {} });
+    });
+    console.info = (message) => infos.push(String(message));
+    try {
+        scheduler.now = () => timers.clock.value;
+        scheduler.wallNowMs = timers.wallNowMs;
+        scheduler.setTimeoutFn = timers.setTimeoutFn;
+        scheduler.clearTimeoutFn = timers.clearTimeoutFn;
+        scheduler.random = () => 0;
+        await scheduler.start([]);
+
+        await kiaraBot.handleChatMessage(broadcasterMessage("!timeradd links 60"), undefined, {
+            notify: (message) => replies.push(message)
+        });
+        timers.advance(60 * MINUTE_MS);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(sent, ["Links here"]);
+
+        await kiaraBot.handleChatMessage(broadcasterMessage("!settimezone Asia/Tokyo"), undefined, {
+            notify: (message) => replies.push(message)
+        });
+        assert.equal(getStreamerTimezone(), "Asia/Tokyo");
+        assert.equal(infos.some((info) => info.includes("Re-anchored 1 pending timer slot")), true);
+
+        const linksPosts = () => sent.filter((message) => message === "Links here");
+        timers.advance(59 * MINUTE_MS);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(linksPosts().length, 1, "the old UTC slot must not fire");
+        timers.advance(MINUTE_MS);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(linksPosts().length, 2);
+
+        const local = DateTime.fromMillis(timers.wallNowMs(), { zone: "Asia/Tokyo" });
+        assert.equal(local.toFormat("HH:mm"), "11:00", "the slot keeps its local hour in the new zone");
+    } finally {
+        scheduler.now = originalTiming.now;
+        scheduler.wallNowMs = originalTiming.wallNowMs;
+        scheduler.setTimeoutFn = originalTiming.setTimeoutFn;
+        scheduler.clearTimeoutFn = originalTiming.clearTimeoutFn;
+        scheduler.random = originalTiming.random;
+        console.info = originalInfo;
+        kiaraBot.setPostMessageOverride(null);
+        kiaraBot.setStreamLive(false);
+        setStreamerTimezone(previousZone);
+    }
+});
+
 test("timer commands match a stored tag that keeps capitals", async () => {
     fs.writeFileSync(COMMAND_FILE, JSON.stringify([
         { Index: "1", Tag: "Links", Response: "Links here", Timer: "No" }
@@ -659,11 +940,18 @@ test("formatTimerList truncates near the chat budget", () => {
 
     const line = formatTimerList(entries, 400);
     assert.equal(line.length <= 400, true);
-    assert.equal(line.includes("more"), true);
+    assert.equal(line.startsWith("!command-tag-0 (10 min), "), true, "the list starts with the first tag");
+    const overflow = Number(line.match(/\+(\d+) more$/)[1]);
+    const rendered = line.split(", ").slice(0, -1);
+    assert.deepEqual(
+        rendered,
+        entries.slice(0, rendered.length).map((entry) => `!${entry.tag} (${entry.intervalMinutes} min)`),
+        "the rendered tags keep their order and labels"
+    );
+    assert.equal(rendered.length + overflow, entries.length, "the counts add up to every tag");
 
     const narrow = formatTimerList(entries, 20);
-    assert.equal(narrow.length <= 20, true);
-    assert.equal(narrow.includes("more"), true);
+    assert.equal(narrow, "!command-t, +39 more", "a tight budget keeps the marker inside the limit");
 
     assert.equal(formatTimerList([], 400), "");
 });
@@ -677,14 +965,20 @@ test("the event-mode allowlist still blocks timer commands", async () => {
     }
 });
 
-test("performGracefulExit stops the timed message scheduler", async () => {
+test("performGracefulExit stops the timed message scheduler and restores the shared one", async () => {
+    const originalScheduler = kiaraBot.timedMessagesScheduler;
     const { scheduler, timers } = createScheduler();
-    kiaraBot.setTimedMessagesScheduler(scheduler);
-    await scheduler.start([timedRecord("one", 10)]);
-    assert.equal(timers.pending() > 0, true);
+    try {
+        kiaraBot.setTimedMessagesScheduler(scheduler);
+        await scheduler.start([timedRecord("one", 10)]);
+        assert.equal(timers.pending() > 0, true);
 
-    await kiaraBot.performGracefulExit({ exitProcess: false });
-    assert.equal(timers.pending(), 0);
+        await kiaraBot.performGracefulExit({ exitProcess: false });
+        assert.equal(timers.pending(), 0);
+    } finally {
+        kiaraBot.setTimedMessagesScheduler(originalScheduler);
+        assert.equal(kiaraBot.timedMessagesScheduler, originalScheduler, "the shared scheduler is restored");
+    }
 });
 
 test("timer commands reject unauthorized callers silently", async () => {
@@ -754,6 +1048,33 @@ test("timer command errors are specific and do not write", async () => {
 
     const records = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
     assert.deepEqual(records, originalRecords);
+});
+
+test("timer commands report an unreadable command list and leave it alone", async () => {
+    const replies = [];
+    const context = { channel: "broadcaster", ismod: true, notify: (message) => replies.push(message) };
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+        fs.writeFileSync(COMMAND_FILE, "{invalid", "utf8");
+        const commands = [
+            ["!timeradd", ["!timeradd", "links", "10"]],
+            ["!timerremove", ["!timerremove", "links"]],
+            ["!timerlist", ["!timerlist"]]
+        ];
+        for (const [command, args] of commands) {
+            await kiaraBot.handleTimerCommand(command, args, context);
+            assert.equal(replies.at(-1), "@broadcaster timer update failed, check the bot logs.", command);
+            assert.equal(fs.readFileSync(COMMAND_FILE, "utf8"), "{invalid", `${command} must not write`);
+        }
+
+        fs.rmSync(COMMAND_FILE, { force: true });
+        await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "links", "10"], context);
+        assert.equal(replies.at(-1), "@broadcaster timer update failed, check the bot logs.");
+        assert.equal(fs.existsSync(COMMAND_FILE), false, "a missing list must not be created");
+    } finally {
+        console.error = originalError;
+    }
 });
 
 test("concurrent timer writes through the shared lock keep both records", async () => {
