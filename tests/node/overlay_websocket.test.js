@@ -1319,8 +1319,6 @@ test("the message cap exits the oldest live message and skips one already exitin
 test("the overlay stylesheet ships the motion contract", async () => {
     const template = await readFile(CHATWIDGET_PATH, "utf8");
 
-    assert.ok(template.includes("@keyframes chat-message-enter"), "the entry keyframes exist");
-    assert.ok(template.includes("@keyframes chat-message-exit"), "the exit keyframes exist");
     assert.ok(template.includes("--animation-distance"), "the travel distance is a property");
     assert.ok(template.includes("--animation-exit-speed"), "the exit speed is a property");
     assert.ok(
@@ -1335,6 +1333,68 @@ test("the overlay stylesheet ships the motion contract", async () => {
         !template.includes("setTimeout(() => newMessage"),
         "no timer gates the entry class"
     );
+});
+
+test("the default layout points both states at its own keyframes", async () => {
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    const dom = new JSDOM(template);
+    try {
+        const rules = [...dom.window.document.styleSheets[0].cssRules];
+        const ruleFor = (selector) => rules.find((rule) => rule.selectorText === selector);
+        const keyframesNamed = (name) => rules.find((rule) => rule.name === name);
+
+        const states = [
+            {
+                selector: ".chat-message.chat-message-visible .chat-message-inner",
+                keyframes: "chat-message-enter",
+                duration: "var(--animation-speed)",
+                transforms: ["translateY(var(--animation-distance))", "translateY(0px)"],
+                opacities: ["0", "1"]
+            },
+            {
+                selector: ".chat-message.chat-message-exiting .chat-message-inner",
+                keyframes: "chat-message-exit",
+                duration: "var(--animation-exit-speed)",
+                transforms: ["translateY(0px)", "translateY(var(--animation-distance))"],
+                opacities: ["1", "0"]
+            }
+        ];
+        for (const { selector, keyframes, duration, transforms, opacities } of states) {
+            const overrideRule = ruleFor(selector);
+            assert.ok(overrideRule, `the default override for ${selector} exists`);
+            const animation = overrideRule.style.getPropertyValue("animation");
+            assert.equal(
+                animation.split(" ")[0],
+                keyframes,
+                `${selector} animates with ${keyframes}`
+            );
+            assert.ok(animation.includes(duration), `${selector} runs at ${duration}`);
+            assert.ok(animation.endsWith("both"), `${selector} holds its end frame`);
+
+            const keyframeRule = keyframesNamed(keyframes);
+            assert.ok(keyframeRule, `${keyframes} is defined at the top level`);
+            const frames = [...keyframeRule.cssRules];
+            assert.deepEqual(
+                frames.map((frame) => frame.keyText),
+                ["0%", "100%"],
+                `${keyframes} carries both ends`
+            );
+            for (const [index, frame] of frames.entries()) {
+                assert.equal(
+                    frame.style.transform,
+                    transforms[index],
+                    `${keyframes} slides by the declared distance`
+                );
+                assert.equal(
+                    frame.style.opacity,
+                    opacities[index],
+                    `${keyframes} fades from ${opacities[0]} to ${opacities[1]}`
+                );
+            }
+        }
+    } finally {
+        dom.window.close();
+    }
 });
 
 test("the horizontal layout points both states at its own keyframes", async () => {
