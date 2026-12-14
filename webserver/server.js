@@ -3,9 +3,12 @@ import jsonfile from "jsonfile"
 import path from "path"
 import fs from "fs"
 import { getUtcNowIsoString } from "../timeUtils.js"
+import { DEFAULT_OVERLAY_PORT, DEFAULT_WEB_PORT, OVERLAY_PORT_PLACEHOLDER } from "./ports.js"
 
 const app = express();
-const port = process.env.WEB_PORT || 8081;
+const port = process.env.WEB_PORT || DEFAULT_WEB_PORT;
+// The overlay page cannot import the port, so the HTML template carries a placeholder the route fills in.
+const overlayPageTemplate = fs.readFileSync(path.join(import.meta.dirname, "www", "chatwidget.html"), "utf8");
 
 // Data file paths - look in parent directory's data folder
 function getQuotePath() {
@@ -362,7 +365,9 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/chatwidget", (_req, res) => {
-    res.sendFile("chatwidget.html", { root: path.join(import.meta.dirname, "www") });
+    // A stale literal in the page would leave every OBS and browser overlay dialling a dead port.
+    const page = overlayPageTemplate.replaceAll(OVERLAY_PORT_PLACEHOLDER, String(DEFAULT_OVERLAY_PORT));
+    res.type("html").send(page);
 });
 
 // Centralized error handling middleware
