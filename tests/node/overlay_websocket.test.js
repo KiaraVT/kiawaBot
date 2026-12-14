@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import net from "node:net";
 import test from "node:test";
 import { WebSocket } from "ws";
 
@@ -12,17 +13,18 @@ import {
 
 const WAIT_INTERVAL_MS = 10;
 const WAIT_TIMEOUT_MS = 2000;
+const SLOW_BUFFER_BYTES = 8 * 1024 * 1024 + 1;
+const OVERSIZED_FRAME_BYTES = 5000;
+const LOOPBACK_ORIGIN = "http://127.0.0.1:8081";
+const OVERRIDE_ORIGIN = "http://overlay.test:9000";
 
-const server = ensureWebSocketServer({ port: 0 });
-await once(server, "listening");
-const overlayPort = server.address().port;
 const openClients = new Set();
+let server = ensureWebSocketServer({ port: 0, exitOnServerError: false });
+await once(server, "listening");
+let overlayPort = server.address().port;
 
 test.after(async () => {
-    for (const client of openClients) {
-        client.close();
-    }
-    await new Promise((resolve) => server.close(resolve));
+    await stopServer();
 });
 
 /**
@@ -42,13 +44,28 @@ async function waitFor(predicate, description) {
 
 /**
  * Connects an overlay client and waits for the handshake to finish.
+ * @param {{origin?: string}} [handshake]
  * @returns {Promise<WebSocket>}
  */
-async function connectClient() {
-    const client = new WebSocket(`ws://127.0.0.1:${overlayPort}`);
+async function connectClient(handshake = {}) {
+    const options = handshake.origin === undefined ? undefined : { origin: handshake.origin };
+    const client = new WebSocket(`ws://127.0.0.1:${overlayPort}`, options);
     openClients.add(client);
     await once(client, "open");
     return client;
+}
+
+/**
+ * Asserts that the server rejects an upgrade from a foreign origin.
+ * @param {string} origin
+ */
+async function expectRejectedOrigin(origin) {
+    const client = new WebSocket(`ws://127.0.0.1:${overlayPort}`, { origin });
+    try {
+        await assert.rejects(once(client, "open"), /Unexpected server response: 403/);
+    } finally {
+        client.terminate();
+    }
 }
 
 /**
@@ -74,6 +91,32 @@ async function resetRegistry() {
         await closeClient(client);
     }
     await waitFor(() => websockets.length === 0, "the overlay registry to empty out");
+}
+
+/**
+ * Stops the running server and its heartbeat.
+ */
+async function stopServer() {
+    await resetRegistry();
+    if (!server) {
+        return;
+    }
+    const current = server;
+    server = null;
+    const closed = once(current, "close");
+    current.close();
+    await closed;
+}
+
+/**
+ * Replaces the running server with one that uses the given options.
+ * @param {object} [options]
+ */
+async function restartServer(options = {}) {
+    await stopServer();
+    server = ensureWebSocketServer({ port: 0, exitOnServerError: false, ...options });
+    await once(server, "listening");
+    overlayPort = server.address().port;
 }
 
 /**
@@ -170,6 +213,10 @@ test("a client socket error drops only that client", async () => {
             !websockets.includes(failingServerSocket),
             "the failing client leaves the registry"
         );
+        await waitFor(
+            () => failingClient.readyState === WebSocket.CLOSED,
+            "the failing socket to terminate"
+        );
 
         sendToAllChatWidgets({ kiawaAction: "Message", message: "after error" });
         await waitFor(
@@ -219,5 +266,181 @@ test("the heartbeat sweep terminates clients that stop answering pings", async (
     } finally {
         await closeClient(responsiveClient);
         await closeClient(stalledClient);
+    }
+});
+
+test("the default allowlist accepts the dashboard origin and local file sources", async () => {
+    await resetRegistry();
+    const loopbackClient = await connectClient({ origin: LOOPBACK_ORIGIN });
+    const fileClient = await connectClient({ origin: "null" });
+
+    try {
+        const loopbackMessages = collectMessages(loopbackClient);
+        sendToAllChatWidgets({ kiawaAction: "Message", message: "allowlisted" });
+        await waitFor(
+            () => loopbackMessages.length === 1,
+            "the allowlisted origin to receive the broadcast"
+        );
+        assert.equal(loopbackMessages[0].message, "allowlisted");
+    } finally {
+        await closeClient(loopbackClient);
+        await closeClient(fileClient);
+    }
+});
+
+test("a foreign origin is rejected on the upgrade", async () => {
+    await resetRegistry();
+    await expectRejectedOrigin("https://evil.example");
+});
+
+test("the origin allowlist environment override replaces the defaults", async () => {
+    const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
+    process.env.OVERLAY_ALLOWED_ORIGINS = OVERRIDE_ORIGIN;
+    await restartServer();
+
+    try {
+        const overrideClient = await connectClient({ origin: OVERRIDE_ORIGIN });
+        try {
+            const messages = collectMessages(overrideClient);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "override" });
+            await waitFor(
+                () => messages.length === 1,
+                "the configured origin to receive the broadcast"
+            );
+        } finally {
+            await closeClient(overrideClient);
+        }
+
+        await expectRejectedOrigin(LOOPBACK_ORIGIN);
+    } finally {
+        if (previousOrigins === undefined) {
+            delete process.env.OVERLAY_ALLOWED_ORIGINS;
+        } else {
+            process.env.OVERLAY_ALLOWED_ORIGINS = previousOrigins;
+        }
+        await restartServer();
+    }
+});
+
+test("connections beyond the client cap are rejected without disturbing the rest", async () => {
+    await restartServer({ maxClients: 2 });
+
+    try {
+        const firstClient = await connectClient();
+        const secondClient = await connectClient();
+        await waitForClientCount(2);
+
+        const thirdClient = new WebSocket(`ws://127.0.0.1:${overlayPort}`);
+        thirdClient.on("error", () => {});
+        let thirdCloseCode = null;
+        thirdClient.on("close", (code) => {
+            thirdCloseCode = code;
+        });
+
+        try {
+            const secondMessages = collectMessages(secondClient);
+            await waitFor(() => thirdCloseCode !== null, "the excess client to be turned away");
+            assert.equal(thirdCloseCode, 1013, "the excess client is turned away with try-again-later");
+            assert.equal(websockets.length, 2, "the cap keeps the registry at its limit");
+
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "still full" });
+            await waitFor(
+                () => secondMessages.length === 1,
+                "the accepted clients to keep receiving the broadcast"
+            );
+        } finally {
+            await closeClient(firstClient);
+            await closeClient(secondClient);
+            thirdClient.terminate();
+        }
+    } finally {
+        await restartServer();
+    }
+});
+
+test("an oversized client frame closes the connection", async () => {
+    await resetRegistry();
+    const client = await connectClient();
+    client.on("error", () => {});
+    let closeCode = null;
+    client.on("close", (code) => {
+        closeCode = code;
+    });
+
+    try {
+        client.send("x".repeat(OVERSIZED_FRAME_BYTES));
+        await waitFor(() => closeCode !== null, "the oversized frame to close the connection");
+        assert.equal(closeCode, 1009, "the frame cap closes with message-too-big");
+    } finally {
+        await closeClient(client);
+    }
+});
+
+test("a client that stops draining is terminated on the next broadcast", async () => {
+    await resetRegistry();
+    const survivorClient = await connectClient();
+    const slowClient = await connectClient();
+    await waitForClientCount(2);
+
+    const slowServerSocket = websockets[websockets.length - 1];
+
+    try {
+        const survivorMessages = collectMessages(survivorClient);
+        Object.defineProperty(slowServerSocket, "bufferedAmount", {
+            value: SLOW_BUFFER_BYTES,
+            configurable: true
+        });
+
+        sendToAllChatWidgets({ kiawaAction: "Message", message: "after backpressure" });
+        await waitFor(
+            () => survivorMessages.length === 1,
+            "the draining client to receive the broadcast"
+        );
+
+        assert.ok(
+            !websockets.includes(slowServerSocket),
+            "the slow client leaves the registry"
+        );
+        assert.equal(slowClient.readyState, WebSocket.CLOSED, "the slow socket is terminated");
+    } finally {
+        await closeClient(survivorClient);
+        await closeClient(slowClient);
+    }
+});
+
+test("a bind failure is reported and the next call recreates the server", async () => {
+    await stopServer();
+    assert.equal(server, null);
+
+    const blocker = net.createServer();
+    await new Promise((resolve) => blocker.listen(0, resolve));
+    const blockedPort = blocker.address().port;
+
+    const failingServer = ensureWebSocketServer({ port: blockedPort, exitOnServerError: false });
+    let bindError;
+    try {
+        [bindError] = await once(failingServer, "error");
+    } finally {
+        await new Promise((resolve) => blocker.close(resolve));
+        const closed = once(failingServer, "close");
+        failingServer.close();
+        await closed;
+    }
+
+    assert.match(bindError.message, /EADDRINUSE/i);
+
+    server = ensureWebSocketServer({ port: 0, exitOnServerError: false });
+    assert.notEqual(server, failingServer, "a closed server is not reused");
+    await once(server, "listening");
+    overlayPort = server.address().port;
+
+    const client = await connectClient();
+    try {
+        const messages = collectMessages(client);
+        sendToAllChatWidgets({ kiawaAction: "Message", message: "after rebind" });
+        await waitFor(() => messages.length === 1, "the recreated server to broadcast");
+        assert.equal(messages[0].message, "after rebind");
+    } finally {
+        await closeClient(client);
     }
 });

@@ -23,8 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
 
 ### Fixed
-- Allowed any number of overlay clients to share the chat feed at once. The overlay WebSocket server now tracks every connected browser source, removes a client when its socket closes or errors, and drops clients that stop answering a 30 second heartbeat ping. A broken client no longer raises an unhandled error event that could take the bot down.
+- Allowed any number of overlay clients to share the chat feed at once. The overlay WebSocket server now tracks every connected browser source, removes a client when its socket closes or errors, and drops clients that stop answering a 30 second heartbeat ping. A socket error now terminates the client instead of leaving it unmanaged, and a closed server is rebuilt with a fresh heartbeat on the next start. The server caps concurrent clients at 64, caps a client frame at 4 KiB, and disconnects a client whose send buffer passes 8 MiB. A bind failure now exits non-zero so the supervisor restarts the bot.
 - Resolved badge identifier collisions between global and channel Twitch badges. The badge cache now keeps each scope apart, and a channel badge wins over a global badge with the same set and version. Global versions still resolve when the channel set lacks them. Cached badges refresh every five minutes so mid-stream badge uploads reach the overlay, and failed refreshes retry at most every 30 seconds while the cached badges stay in service. A warm cache answers chat messages immediately while the refresh runs in the background, and each badge request carries a 10 second timeout. Failed refreshes log the snapshot age and warn once after 30 minutes without a successful refresh.
+
+### Security
+- Restricted the overlay WebSocket upgrade to an Origin allowlist. The default list accepts the loopback dashboard origins and the `null` origin sent by local file sources. `OVERLAY_ALLOWED_ORIGINS` replaces the list, and `*` accepts every origin.
 
 ## [2.5.0] - 2026-12-09
 

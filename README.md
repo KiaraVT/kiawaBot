@@ -57,6 +57,8 @@ Runs an Express 5 web service on port `8081` (configurable via `WEB_PORT`):
 ### 4. OBS Chat Overlay (`webserver/www/chatwidget.html`)
 A browser overlay client that connects to the bot WebSocket server, rendering Twitch emotes, subscriber badges, and chatter messages in real time. Any number of overlays can connect at once. Each browser source holds its own connection to the shared feed.
 
+The overlay WebSocket server listens on port `8080` and accepts up to 64 clients. Upgrades pass an Origin allowlist that covers the dashboard on `http://127.0.0.1:8081`, `http://localhost:8081`, and local file sources. Set `OVERLAY_ALLOWED_ORIGINS` to a comma separated list to widen or replace that list. The literal value `*` accepts every origin. Clients that stop answering a 30 second heartbeat ping, or let their send buffer pass 8 MiB, are disconnected.
+
 ---
 
 ## Chat Commands Reference
@@ -174,6 +176,7 @@ To display the chat widget in OBS Studio:
    | `BROADCASTER_NAME` | Twitch channel name where the bot operates |
    | `BROADCASTER_ID` | Twitch channel user ID |
    | `WEB_PORT` | Port for the dashboard and overlay server (default: `8081`) |
+| `OVERLAY_ALLOWED_ORIGINS` | Comma separated Origin allowlist for the overlay WebSocket server (default: the loopback dashboard origins and local file sources) |
    | `NODE_ENV` | Runtime environment (`production` or `development`) |
 
 ---
