@@ -53,8 +53,33 @@
                 flex-direction: column;
 
                 --animation-speed: 300ms;
+                --animation-exit-speed: 200ms;
                 --animation-timing-function: ease-out;
+                --animation-distance: 0.5rem;
                 --max-message-lines: 1; /* overwritten by JS updateMaxMessageLines */
+            }
+
+            /* Messages slide in against the direction the layout grows, then leave the way they came. */
+            @keyframes chat-message-enter {
+                from {
+                    opacity: 0;
+                    transform: translateY(var(--animation-distance));
+                }
+                to {
+                    opacity: 1;
+                    transform: translateY(0);
+                }
+            }
+
+            @keyframes chat-message-exit {
+                from {
+                    opacity: 1;
+                    transform: translateY(0);
+                }
+                to {
+                    opacity: 0;
+                    transform: translateY(var(--animation-distance));
+                }
             }
             
             /* display:grid on each message lets us animate from 0fr height to 1fr height (think of it as 0% to 100%) */
@@ -69,6 +94,12 @@
                 grid-template-rows: minmax(auto, 1fr);
             }
 
+            /* A message on its way out collapses back from wherever it currently is. */
+            .chat-message.chat-message-exiting {
+                grid-template-rows: minmax(0, 0fr);
+                transition-duration: var(--animation-exit-speed);
+            }
+
             .chat-message-inner {
                 overflow: hidden;
                 min-height: 0;
@@ -79,11 +110,17 @@
                 font-size: 1rem;
                 -webkit-text-stroke: 1px black;
                 opacity: 0;
-                transition: opacity var(--animation-speed) var(--animation-timing-function);
             }
 
             .chat-message.chat-message-visible .chat-message-inner {
                 opacity: 1;
+                animation: chat-message-enter var(--animation-speed) var(--animation-timing-function) both;
+            }
+
+            /* The exit animation replaces the entry one, so a promptly deleted message never lingers. */
+            .chat-message.chat-message-exiting .chat-message-inner {
+                opacity: 0;
+                animation: chat-message-exit var(--animation-exit-speed) var(--animation-timing-function) both;
             }
 
             /* Vertical layout has these message sub-elements flow in order like natural text. Horizontal layout later on these styles needs to treat them differently. */
@@ -93,6 +130,29 @@
 
             /* Short, wide windows (3:1 aspect ratio or wider) switch to a horizontal layout. */
             @media (min-aspect-ratio: 3/1) {
+                /* The entry direction follows the row: in from the right, back out to the right. */
+                @keyframes chat-message-enter-horizontal {
+                    from {
+                        opacity: 0;
+                        transform: translateX(var(--animation-distance));
+                    }
+                    to {
+                        opacity: 1;
+                        transform: translateX(0);
+                    }
+                }
+
+                @keyframes chat-message-exit-horizontal {
+                    from {
+                        opacity: 1;
+                        transform: translateX(0);
+                    }
+                    to {
+                        opacity: 0;
+                        transform: translateX(var(--animation-distance));
+                    }
+                }
+
                 #chat-messages {
                     flex-direction: row;
                     /* change this to affect the spacing between messages */
@@ -112,6 +172,20 @@
                 .chat-message.chat-message-visible {
                     grid-template-rows: unset;
                     max-width: 10rem; /* change this to allow wider horizontal messages */
+                }
+
+                .chat-message.chat-message-exiting {
+                    grid-template-rows: unset;
+                    max-width: 0;
+                    transition-duration: var(--animation-exit-speed);
+                }
+
+                .chat-message.chat-message-visible .chat-message-inner {
+                    animation-name: chat-message-enter-horizontal;
+                }
+
+                .chat-message.chat-message-exiting .chat-message-inner {
+                    animation-name: chat-message-exit-horizontal;
                 }
 
                 .chat-message-inner {
@@ -142,6 +216,15 @@
                     overflow: hidden;
                     text-overflow: ellipsis;
                     white-space: nowrap;
+                }
+            }
+
+            /* Covers every size transition and keyframe at once. OBS custom CSS can zero the
+               same two properties when the host OS setting does not reach the browser source. */
+            @media (prefers-reduced-motion: reduce) {
+                #chat-messages {
+                    --animation-speed: 0ms;
+                    --animation-exit-speed: 0ms;
                 }
             }
         </style>
@@ -275,14 +358,115 @@
         //this function is used to sort an array high to low
         function compareStartIndex(a,b) {return b.startIndex - a.startIndex};
 
+        const MAX_CHAT_MESSAGES = 30;
+        const MESSAGE_EXIT_FALLBACK_MARGIN_MS = 100;
+        const DEFAULT_MESSAGE_EXIT_DURATION_MS = 200;
+
+        /**
+         * Parses one CSS time token, in milliseconds.
+         * @param {string} rawValue
+         * @returns {number | undefined}
+         */
+        function parseTimeMs(rawValue) {
+            const trimmedValue = rawValue.trim();
+            const value = Number.parseFloat(trimmedValue);
+            if (!Number.isFinite(value) || value < 0) {
+                return undefined;
+            }
+            if (trimmedValue.endsWith("ms")) {
+                return value;
+            }
+            if (trimmedValue.endsWith("s")) {
+                return value * 1000;
+            }
+            return undefined;
+        }
+
+        /**
+         * Resolves how long the exit collapse actually runs, in milliseconds.
+         * Computed transition durations carry the resolved value, so calc() and other
+         * computed overrides keep working where the raw custom property token would not.
+         * @param {HTMLElement} message
+         * @returns {number}
+         */
+        function readExitDurationMs(message) {
+            const computedStyle = getComputedStyle(message);
+            const transitionDurations = computedStyle.transitionDuration
+                .split(",")
+                .map(parseTimeMs)
+                .filter((durationMs) => durationMs !== undefined);
+            if (transitionDurations.length > 0) {
+                return Math.max(...transitionDurations);
+            }
+            return parseTimeMs(computedStyle.getPropertyValue("--animation-exit-speed"))
+                ?? DEFAULT_MESSAGE_EXIT_DURATION_MS;
+        }
+
+        /**
+         * Removes a message once its exit animation ends, and only once.
+         * @param {HTMLElement} message
+         */
+        function removeMessageWithExit(message) {
+            if (message.dataset.exiting === "true") {
+                return;
+            }
+            message.dataset.exiting = "true";
+
+            const finishRemoval = () => {
+                message.removeEventListener("transitionend", onTransitionEnd);
+                clearTimeout(fallbackTimer);
+                message.remove();
+            };
+            const onTransitionEnd = (event) => {
+                if (event.target === message) {
+                    finishRemoval();
+                }
+            };
+
+            message.addEventListener("transitionend", onTransitionEnd);
+            // The exit class has to land first: it is what swaps the collapse to the exit speed.
+            message.classList.add("chat-message-exiting");
+
+            // The transition only covers grid-template-rows vertically and max-width horizontally,
+            // so the fallback keeps a hidden tab or a dropped frame from leaving a ghost message.
+            const exitDurationMs = readExitDurationMs(message);
+            const fallbackDelayMs = exitDurationMs === 0
+                ? 0
+                : exitDurationMs + MESSAGE_EXIT_FALLBACK_MARGIN_MS;
+            const fallbackTimer = setTimeout(finishRemoval, fallbackDelayMs);
+        }
+
+        /**
+         * Counts the messages that are not already animating out.
+         * @param {HTMLElement} chatMessages
+         * @returns {number}
+         */
+        function countLiveMessages(chatMessages) {
+            return [...chatMessages.children]
+                .filter((message) => message.dataset.exiting !== "true")
+                .length;
+        }
+
+        /**
+         * Finds the oldest message that is not already animating out.
+         * @param {HTMLElement} chatMessages
+         * @returns {HTMLElement | undefined}
+         */
+        function findOldestLiveMessage(chatMessages) {
+            return [...chatMessages.children]
+                .find((message) => message.dataset.exiting !== "true");
+        }
+
         function removeChatMessagesByUserId(userID) {
           console.log(userID);
-          document.querySelectorAll(`.chat-message[userID="${userID}"]`).forEach(element => element.remove());
+          document.querySelectorAll(`.chat-message[userID="${userID}"]`)
+            .forEach(element => removeMessageWithExit(element));
         }
 
         function removeChatMessagesByMessageId(messageID) {
           console.log(`.chat-message[messageID=${messageID}]`)
-          document.querySelectorAll(`.chat-message[messageID="${messageID}"]`).forEach(element => element.remove());
+          document.querySelectorAll(`.chat-message[messageID="${messageID}"]`)
+            .forEach(element => removeMessageWithExit(element));
         }
 
         // https://dev.twitch.tv/docs/eventsub/eventsub-reference/#channel-moderate-event-v2
@@ -386,19 +570,17 @@
           
           chatMessages.appendChild(newMessage);
 
-          //if chat messages exceed 30, trim the list down
-          while (chatMessages.children.length > 30) {
-              chatMessages.children[0].remove();
-          }
-          
-          // If we're dropping messages, animate the topmost remaining child back to zero size before we remove them entirely next time.
-          // Honestly probably doesn't matter given no current layouts can even show 30 to begin with (therefore the animation takes place entirely off-screen).
-          if (chatMessages.children.length >= 30) {
-              chatMessages.children[0].classList.remove("chat-message-visible");
-          }
+          // Reading a layout value forces the collapsed start frame to be computed before the class
+          // flips, so the entry animation starts from it without waiting on a timer.
+          void newMessage.offsetHeight;
+          newMessage.classList.add("chat-message-visible");
 
-          // Need to wait just a moment for the initial collapsed height element to be drawn, before it can be animated from that state.  20ms is way overkill but still unnoticeable.
-          setTimeout(() => newMessage.classList.add("chat-message-visible"), 20);
+          // Trim down to the cap, leaving messages that are already animating out to finish.
+          let liveMessageCount = countLiveMessages(chatMessages);
+          while (liveMessageCount > MAX_CHAT_MESSAGES) {
+              removeMessageWithExit(findOldestLiveMessage(chatMessages));
+              liveMessageCount -= 1;
+          }
         }
 
         //next steps

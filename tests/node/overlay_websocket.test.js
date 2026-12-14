@@ -30,6 +30,9 @@ const LOOPBACK_ORIGIN = "http://127.0.0.1:8081";
 const OVERRIDE_ORIGIN = "http://overlay.test:9000";
 const REFUSED_ORIGIN = "https://evil.example";
 const CHATWIDGET_PATH = new URL("../../webserver/www/chatwidget.html", import.meta.url);
+// Floor for the page's terminal exit fallback delay. Mirrors DEFAULT_MESSAGE_EXIT_DURATION_MS;
+// the fallback margin stays unpinned so it can be retuned in the source alone.
+const DEFAULT_MESSAGE_EXIT_DURATION_MS = 200;
 
 const openClients = new Set();
 let server = ensureWebSocketServer({ port: 0, exitOnServerError: false });
@@ -983,6 +986,609 @@ test("a chat message reaches a rendered overlay page", async () => {
         setBadgeFetchDefaults();
         resetBadgeCache();
         await waitForClientCount(0);
+    }
+});
+
+let messageSequence = 0;
+
+/**
+ * Renders the overlay page in jsdom with animation durations short enough for tests.
+ * @param {{speed?: string, exitSpeed?: string}} [durations]
+ * @returns {Promise<{dom: JSDOM, document: Document, chatMessages: HTMLElement}>}
+ */
+async function openOverlayPage(durations = {}) {
+    const { speed = "1ms", exitSpeed = "1ms" } = durations;
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    const page = template.replaceAll(OVERLAY_PORT_PLACEHOLDER, String(DEFAULT_OVERLAY_PORT));
+    const dom = new JSDOM(page, {
+        runScripts: "dangerously",
+        url: `http://127.0.0.1:${overlayPort}/chatwidget`,
+        beforeParse(window) {
+            window.WebSocket = class extends WebSocket {
+                constructor() {
+                    super(`ws://127.0.0.1:${overlayPort}`);
+                }
+            };
+            window.console = { log() {}, error: console.error, warn: console.warn };
+        }
+    });
+    const document = dom.window.document;
+    const chatMessages = document.getElementById("chat-messages");
+    // The page resolves these properties before it picks a fallback timer, so an inline
+    // override here drives the timers exactly as a stylesheet change would.
+    chatMessages.style.setProperty("--animation-speed", speed);
+    chatMessages.style.setProperty("--animation-exit-speed", exitSpeed);
+    await waitForClientCount(1);
+    return { dom, document, chatMessages };
+}
+
+/**
+ * Appends one message through the page's own renderer.
+ * @param {import("jsdom").DOMWindow} window
+ * @param {{id?: string, userID?: string, text?: string}} [message]
+ * @returns {string} the message ID
+ */
+function renderMessage(window, message = {}) {
+    messageSequence += 1;
+    const id = message.id ?? `message-${messageSequence}`;
+    const userID = message.userID ?? "synthetic-chatter";
+    const text = message.text ?? "hello overlay";
+    window.addMessage({
+        chatter_user_id: userID,
+        color: null,
+        message_id: id,
+        message: { fragments: [{ type: "text", text }] }
+    }, "synthetic-chatter", text, []);
+    return id;
+}
+
+/**
+ * Closes the page and every overlay socket it opened.
+ * @param {{dom: JSDOM}} page
+ */
+async function closeOverlayPage(page) {
+    for (const connection of [...websockets]) {
+        connection.close();
+    }
+    page.dom.window.close();
+    await waitForClientCount(0);
+}
+
+/**
+ * Records the delay of every setTimeout the page schedules while the callback runs.
+ * @param {import("jsdom").DOMWindow} window
+ * @param {() => void} start
+ * @returns {number[]}
+ */
+function recordTimerDelays(window, start) {
+    const delays = [];
+    const realSetTimeout = window.setTimeout;
+    window.setTimeout = (callback, delay, ...args) => {
+        delays.push(delay);
+        return realSetTimeout(callback, delay, ...args);
+    };
+    try {
+        start();
+    } finally {
+        window.setTimeout = realSetTimeout;
+    }
+    return delays;
+}
+
+/**
+ * Makes the computed transition duration unreadable for one element, leaving the
+ * raw custom property as the only source. Restores the lookup when the test ends.
+ * @param {import("jsdom").DOMWindow} window
+ * @param {HTMLElement} element
+ * @returns {() => void}
+ */
+function hideComputedTransitionDuration(window, element) {
+    const realGetComputedStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = (target) => {
+        const style = realGetComputedStyle(target);
+        if (target !== element) {
+            return style;
+        }
+        return new Proxy(style, {
+            get(inner, property) {
+                if (property === "transitionDuration") {
+                    return "normal";
+                }
+                const value = Reflect.get(inner, property, inner);
+                return typeof value === "function" ? value.bind(inner) : value;
+            }
+        });
+    };
+    return () => {
+        window.getComputedStyle = realGetComputedStyle;
+    };
+}
+
+/**
+ * Asserts one fallback timer was scheduled at or after the resolved exit duration.
+ * The page adds its own cushion, so this pins the resolved floor and a close ceiling
+ * instead of the internal margin.
+ * @param {number[]} delays
+ * @param {number} resolvedDurationMs
+ */
+function assertFallbackDelay(delays, resolvedDurationMs) {
+    assert.equal(delays.length, 1, "exactly one fallback timer is scheduled");
+    assert.ok(Number.isFinite(delays[0]), "the fallback delay is a finite number");
+    assert.ok(
+        delays[0] >= resolvedDurationMs,
+        `the fallback waits the resolved ${resolvedDurationMs} ms, not a shorter source`
+    );
+    assert.ok(
+        delays[0] < resolvedDurationMs + 250,
+        `the fallback does not wait far past the resolved ${resolvedDurationMs} ms`
+    );
+}
+
+test("an incoming message starts its entry animation in the same task", async () => {
+    const page = await openOverlayPage();
+    try {
+        renderMessage(page.dom.window, { id: "entry" });
+
+        const message = page.document.querySelector(".chat-message");
+        assert.ok(message, "the message is appended");
+        assert.ok(
+            message.classList.contains("chat-message-visible"),
+            "the visible class lands without waiting for a timer"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a deleted message animates out before it is removed", async () => {
+    const page = await openOverlayPage({ exitSpeed: "60ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(
+            message.classList.contains("chat-message-exiting"),
+            "the message is marked as leaving"
+        );
+        assert.ok(message.isConnected, "the node survives the start of the exit");
+        await waitFor(() => !message.isConnected, "the message to be removed after the exit");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a second delete during the exit does not restart the removal", async () => {
+    const page = await openOverlayPage({ exitSpeed: "60ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const removals = [];
+        const removeMessage = message.remove.bind(message);
+        message.remove = () => {
+            removals.push(Date.now());
+            removeMessage();
+        };
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(message.isConnected, "the duplicate delete leaves the node to finish its exit");
+        await waitFor(() => !message.isConnected, "the message to be removed once");
+        assert.equal(removals.length, 1, "the duplicate delete does not re-register the removal");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a transition end from a child does not remove the row mid-exit", async () => {
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const inner = message.querySelector(".chat-message-inner");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+        inner.dispatchEvent(new page.dom.window.TransitionEvent("transitionend", {
+            bubbles: true,
+            propertyName: "opacity"
+        }));
+
+        assert.ok(message.isConnected, "the child event is ignored");
+
+        message.dispatchEvent(new page.dom.window.TransitionEvent("transitionend", {
+            bubbles: true,
+            propertyName: "grid-template-rows"
+        }));
+        await waitFor(() => !message.isConnected, "the row's own event to remove it");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("ban, timeout, and warn exit every row of the affected user", async () => {
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const actions = [
+            { action: "ban", userID: "banned-user" },
+            { action: "timeout", userID: "timed-out-user" },
+            { action: "warn", userID: "warned-user" }
+        ];
+        for (const { userID } of actions) {
+            renderMessage(page.dom.window, { userID });
+            renderMessage(page.dom.window, { userID });
+        }
+        renderMessage(page.dom.window, { userID: "survivor" });
+
+        for (const { action, userID } of actions) {
+            page.dom.window.handleModAction({ action, [action]: { user_id: userID } });
+        }
+
+        for (const { userID } of actions) {
+            assert.equal(
+                page.document.querySelectorAll(
+                    `.chat-message[userID="${userID}"].chat-message-exiting`
+                ).length,
+                2,
+                `both rows of ${userID} exit`
+            );
+        }
+        assert.equal(
+            page.document.querySelectorAll('.chat-message[userID="survivor"].chat-message-exiting')
+                .length,
+            0,
+            "the untouched user keeps its row"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("transitionend removes the message without waiting for the fallback", async () => {
+    // Longer than the waitFor timeout, so only the event can finish the removal in time.
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+        message.dispatchEvent(new page.dom.window.TransitionEvent("transitionend", {
+            bubbles: true,
+            propertyName: "grid-template-rows"
+        }));
+
+        await waitFor(() => !message.isConnected, "the transition end to remove the message");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a zero exit duration removes a deleted message promptly", async () => {
+    const page = await openOverlayPage({ exitSpeed: "0ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(message.classList.contains("chat-message-exiting"), "the exit still runs");
+        await waitFor(() => !message.isConnected, "the message to be removed without motion");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the message cap exits the oldest live message and skips one already exiting", async () => {
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const oldestID = renderMessage(page.dom.window);
+        for (let index = 1; index < 30; index += 1) {
+            renderMessage(page.dom.window);
+        }
+        assert.equal(page.chatMessages.children.length, 30, "the cap allows 30 messages");
+
+        // The 31st message pushes the oldest out.
+        renderMessage(page.dom.window);
+        const oldest = page.document.querySelector(`.chat-message[messageID="${oldestID}"]`);
+        assert.ok(oldest.classList.contains("chat-message-exiting"), "the oldest message exits");
+        assert.equal(
+            page.document.querySelectorAll(".chat-message-exiting").length,
+            1,
+            "only the oldest message exits"
+        );
+
+        // A message still exiting must not be picked again while it collapses.
+        renderMessage(page.dom.window);
+        assert.equal(
+            page.document.querySelectorAll(".chat-message-exiting").length,
+            2,
+            "the next oldest message exits instead of the one in flight"
+        );
+        assert.ok(oldest.isConnected, "the first exiting message is left to finish");
+        assert.equal(
+            page.chatMessages.children.length,
+            32,
+            "the cap counts live messages, not exiting ones"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the overlay stylesheet ships the motion contract", async () => {
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+
+    assert.ok(template.includes("--animation-distance"), "the travel distance is a property");
+    assert.ok(template.includes("--animation-exit-speed"), "the exit speed is a property");
+    assert.ok(
+        template.includes("transition-duration: var(--animation-exit-speed)"),
+        "the collapse runs at the exit speed, not the entry speed"
+    );
+    assert.ok(
+        template.includes("void newMessage.offsetHeight"),
+        "the entry start frame is forced instead of timed"
+    );
+    assert.ok(
+        !template.includes("setTimeout(() => newMessage"),
+        "no timer gates the entry class"
+    );
+});
+
+test("the default layout points both states at its own keyframes", async () => {
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    const dom = new JSDOM(template);
+    try {
+        const rules = [...dom.window.document.styleSheets[0].cssRules];
+        const ruleFor = (selector) => rules.find((rule) => rule.selectorText === selector);
+        const keyframesNamed = (name) => rules.find((rule) => rule.name === name);
+
+        const states = [
+            {
+                selector: ".chat-message.chat-message-visible .chat-message-inner",
+                keyframes: "chat-message-enter",
+                duration: "var(--animation-speed)",
+                transforms: ["translateY(var(--animation-distance))", "translateY(0px)"],
+                opacities: ["0", "1"]
+            },
+            {
+                selector: ".chat-message.chat-message-exiting .chat-message-inner",
+                keyframes: "chat-message-exit",
+                duration: "var(--animation-exit-speed)",
+                transforms: ["translateY(0px)", "translateY(var(--animation-distance))"],
+                opacities: ["1", "0"]
+            }
+        ];
+        for (const { selector, keyframes, duration, transforms, opacities } of states) {
+            const overrideRule = ruleFor(selector);
+            assert.ok(overrideRule, `the default override for ${selector} exists`);
+            const animation = overrideRule.style.getPropertyValue("animation");
+            assert.equal(
+                animation.split(" ")[0],
+                keyframes,
+                `${selector} animates with ${keyframes}`
+            );
+            assert.ok(animation.includes(duration), `${selector} runs at ${duration}`);
+            assert.ok(animation.endsWith("both"), `${selector} holds its end frame`);
+
+            const keyframeRule = keyframesNamed(keyframes);
+            assert.ok(keyframeRule, `${keyframes} is defined at the top level`);
+            const frames = [...keyframeRule.cssRules];
+            assert.deepEqual(
+                frames.map((frame) => frame.keyText),
+                ["0%", "100%"],
+                `${keyframes} carries both ends`
+            );
+            for (const [index, frame] of frames.entries()) {
+                assert.equal(
+                    frame.style.transform,
+                    transforms[index],
+                    `${keyframes} slides by the declared distance`
+                );
+                assert.equal(
+                    frame.style.opacity,
+                    opacities[index],
+                    `${keyframes} fades from ${opacities[0]} to ${opacities[1]}`
+                );
+            }
+        }
+    } finally {
+        dom.window.close();
+    }
+});
+
+test("the horizontal layout points both states at its own keyframes", async () => {
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    const dom = new JSDOM(template);
+    try {
+        const document = dom.window.document;
+        const mediaRule = findMediaRule(document, "min-aspect-ratio");
+        assert.ok(mediaRule, "a horizontal layout query exists");
+        const ruleFor = (selector) => [...mediaRule.cssRules]
+            .find((rule) => rule.selectorText === selector);
+        const keyframesNamed = (name) => [...mediaRule.cssRules]
+            .find((rule) => rule.name === name);
+
+        const overridePairs = [
+            {
+                selector: ".chat-message.chat-message-visible .chat-message-inner",
+                keyframes: "chat-message-enter-horizontal"
+            },
+            {
+                selector: ".chat-message.chat-message-exiting .chat-message-inner",
+                keyframes: "chat-message-exit-horizontal"
+            }
+        ];
+        for (const { selector, keyframes } of overridePairs) {
+            const overrideRule = ruleFor(selector);
+            assert.ok(overrideRule, `the horizontal override for ${selector} exists`);
+            assert.equal(
+                overrideRule.style.animationName,
+                keyframes,
+                `${selector} uses ${keyframes}`
+            );
+            assert.ok(keyframesNamed(keyframes), `${keyframes} is defined in the query`);
+        }
+    } finally {
+        dom.window.close();
+    }
+});
+
+test("a calc() exit duration reaches the fallback at the resolved length", async () => {
+    const page = await openOverlayPage({ exitSpeed: "calc(900ms)" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        const delays = recordTimerDelays(page.dom.window, () => {
+            page.dom.window.handleMessageDelete({ message_id: messageID });
+        });
+
+        // A duration taken from the default constant would schedule 300 ms instead.
+        assertFallbackDelay(delays, 900);
+        await waitFor(() => !message.isConnected, "the calc() duration to finish");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a seconds exit duration is scaled to milliseconds", async () => {
+    const page = await openOverlayPage({ exitSpeed: "calc(0.4s)" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        const delays = recordTimerDelays(page.dom.window, () => {
+            page.dom.window.handleMessageDelete({ message_id: messageID });
+        });
+
+        // A millisecond reading of "0.4s" (0.4 ms) falls below this floor.
+        assertFallbackDelay(delays, 400);
+        await waitFor(() => !message.isConnected, "the seconds duration to finish");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("an unreadable computed duration falls back to the exit property", async () => {
+    const page = await openOverlayPage({ exitSpeed: "600ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const restoreLookup = hideComputedTransitionDuration(page.dom.window, message);
+
+        try {
+            const delays = recordTimerDelays(page.dom.window, () => {
+                page.dom.window.handleMessageDelete({ message_id: messageID });
+            });
+
+            // The 200 ms terminal default would fall below this floor.
+            assertFallbackDelay(delays, 600);
+            await waitFor(() => !message.isConnected, "the fallback to finish");
+        } finally {
+            restoreLookup();
+        }
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the longest duration in a list wins", async () => {
+    const page = await openOverlayPage({ exitSpeed: "100ms, 400ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        const delays = recordTimerDelays(page.dom.window, () => {
+            page.dom.window.handleMessageDelete({ message_id: messageID });
+        });
+
+        // The first entry would fall below this floor.
+        assertFallbackDelay(delays, 400);
+        await waitFor(() => !message.isConnected, "the longest duration to finish");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("an unparsable duration everywhere still schedules the default", async () => {
+    const page = await openOverlayPage({ exitSpeed: "normal" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const restoreLookup = hideComputedTransitionDuration(page.dom.window, message);
+
+        try {
+            const delays = recordTimerDelays(page.dom.window, () => {
+                page.dom.window.handleMessageDelete({ message_id: messageID });
+            });
+
+            // Without the terminal default the delay computes to NaN and fires at once.
+            assertFallbackDelay(delays, DEFAULT_MESSAGE_EXIT_DURATION_MS);
+            await waitFor(() => !message.isConnected, "the default to finish");
+        } finally {
+            restoreLookup();
+        }
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+/**
+ * Finds the top-level media rule whose condition contains the given fragment.
+ * @param {Document} document
+ * @param {string} conditionFragment
+ * @returns {CSSMediaRule | undefined}
+ */
+function findMediaRule(document, conditionFragment) {
+    for (const sheet of document.styleSheets) {
+        for (const rule of sheet.cssRules) {
+            if (rule.conditionText?.includes(conditionFragment)) {
+                return rule;
+            }
+        }
+    }
+    return undefined;
+}
+
+test("the reduced motion rule targets the duration container and stops the motion", async () => {
+    const page = await openOverlayPage({ speed: "5000ms", exitSpeed: "5000ms" });
+    try {
+        const mediaRule = findMediaRule(page.document, "prefers-reduced-motion");
+        assert.ok(mediaRule, "a reduced motion query exists");
+        const reducedMotionRule = [...mediaRule.cssRules]
+            .find((rule) => rule.selectorText === "#chat-messages");
+        assert.ok(
+            reducedMotionRule,
+            "the query targets the element that declares both durations"
+        );
+        for (const property of ["--animation-speed", "--animation-exit-speed"]) {
+            assert.equal(
+                reducedMotionRule.style.getPropertyValue(property).trim(),
+                "0ms",
+                `${property} is zeroed`
+            );
+        }
+
+        // Apply the rule's own declarations, then delete. Only the query can drop the
+        // 5000 ms baseline to zero.
+        for (const property of ["--animation-speed", "--animation-exit-speed"]) {
+            page.chatMessages.style.setProperty(
+                property,
+                reducedMotionRule.style.getPropertyValue(property)
+            );
+        }
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const delays = recordTimerDelays(page.dom.window, () => {
+            page.dom.window.handleMessageDelete({ message_id: messageID });
+        });
+
+        // The zero branch skips the margin, so the exact value is meaningful here.
+        assert.deepEqual(delays, [0], "the resolved exit duration is zero, not the baseline");
+        await waitFor(() => !message.isConnected, "the message to be removed without motion");
+    } finally {
+        await closeOverlayPage(page);
     }
 });
 
