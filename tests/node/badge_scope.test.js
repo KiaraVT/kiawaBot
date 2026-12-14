@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { getBadgeVersion, resetBadgeCache } from "../../Kiara_bot.js";
+import { getBadgeVersion, resetBadgeCache, BADGE_CACHE_TTL_MS, BADGE_RETRY_MIN_INTERVAL_MS } from "../../Kiara_bot.js";
 
 const CHANNEL_IMAGE = "https://example.test/channel-badge.png";
 const GLOBAL_IMAGE = "https://example.test/global-badge.png";
+const UPDATED_IMAGE = "https://example.test/updated-badge.png";
+
+function createClock(start = 1000) {
+    let current = start;
+    return {
+        now: () => current,
+        advance(milliseconds) {
+            current += milliseconds;
+        }
+    };
+}
 
 function createFetchers({ channel = [], global = [] } = {}) {
     const calls = { channel: 0, global: 0 };
@@ -95,4 +106,111 @@ test("concurrent lookups share one badge load", async () => {
     assert.equal(globalVersion.image_url_4x, GLOBAL_IMAGE);
     assert.equal(calls.channel, 1);
     assert.equal(calls.global, 1);
+});
+
+test("cached badges reload once the TTL elapses", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let currentImage = CHANNEL_IMAGE;
+    const calls = { channel: 0 };
+    const options = {
+        now: clock.now,
+        async channel() {
+            calls.channel += 1;
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: currentImage }] }];
+        },
+        global: async () => []
+    };
+
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+
+    currentImage = UPDATED_IMAGE;
+    clock.advance(BADGE_CACHE_TTL_MS - 1);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls.channel, 1);
+
+    clock.advance(1);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, UPDATED_IMAGE);
+    assert.equal(calls.channel, 2);
+});
+
+test("failed badge loads retry at the minimum interval", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let calls = 0;
+    const options = {
+        now: clock.now,
+        async channel() {
+            calls += 1;
+            if (calls === 1) {
+                throw new Error("badge endpoint down");
+            }
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        global: async () => []
+    };
+
+    assert.equal(await getBadgeVersion("subscriber", "1", options), undefined);
+    assert.equal(await getBadgeVersion("subscriber", "1", options), undefined);
+    assert.equal(calls, 1);
+
+    clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls, 2);
+});
+
+test("a failed refresh keeps serving the cached badge and paces retries", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let failing = false;
+    let calls = 0;
+    const options = {
+        now: clock.now,
+        async channel() {
+            calls += 1;
+            if (failing) {
+                throw new Error("badge endpoint down");
+            }
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        global: async () => []
+    };
+
+    await getBadgeVersion("subscriber", "1", options);
+    failing = true;
+    clock.advance(BADGE_CACHE_TTL_MS);
+
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls, 2);
+
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls, 2);
+
+    clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(calls, 3);
+});
+
+test("a reset fences an in-flight badge load", async () => {
+    resetBadgeCache();
+    let releaseChannel;
+    const pending = getBadgeVersion("subscriber", "1", {
+        now: () => 1000,
+        channel: () => new Promise((resolve) => {
+            releaseChannel = () => resolve([
+                { set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }
+            ]);
+        }),
+        global: async () => []
+    });
+
+    resetBadgeCache();
+    releaseChannel();
+    assert.equal(await pending, undefined);
+
+    const { calls, fetchers } = createFetchers({
+        channel: [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: UPDATED_IMAGE }] }]
+    });
+    assert.equal((await getBadgeVersion("subscriber", "1", fetchers)).image_url_4x, UPDATED_IMAGE);
+    assert.equal(calls.channel, 1);
 });

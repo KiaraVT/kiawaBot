@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
 
 ### Fixed
-- Resolved badge identifier collisions between global and channel Twitch badges. The badge cache now keeps each scope apart, and a channel badge wins over a global badge with the same set and version. Global versions still resolve when the channel set lacks them.
+- Resolved badge identifier collisions between global and channel Twitch badges. The badge cache now keeps each scope apart, and a channel badge wins over a global badge with the same set and version. Global versions still resolve when the channel set lacks them. Cached badges refresh every five minutes so mid-stream badge uploads reach the overlay, and failed refreshes retry at most every 30 seconds while the cached badges stay in service.
 
 ## [2.5.0] - 2026-12-09
 
