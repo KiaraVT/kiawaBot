@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added a slide and fade to incoming overlay messages and to removed ones. Moderator deletes, timeouts, bans, and the message cap all play the exit before the row leaves. A reduced motion query turns both animations off, and the entry speed, exit speed, and travel distance are CSS custom properties.
 - Added a GitHub Pages site under `site/` that publishes chat quotes, a quote total, and attendance streak boards. `npm run export:public` builds the committed snapshot from the private stores, and `scripts/check_public_site.py` enforces the published field set. The caps and field sets live in `scripts/public_site_schema.json`, shared by the exporter and the checker.
 - Added the `.github/workflows/pages.yml` deploy workflow. Validation holds read-only permissions, and deploy holds `pages: write` and `id-token: write` only.
 - Added `docs/public-site.md` and a pull request checklist for snapshot exports.

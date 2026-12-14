@@ -986,6 +986,224 @@ test("a chat message reaches a rendered overlay page", async () => {
     }
 });
 
+let messageSequence = 0;
+
+/**
+ * Renders the overlay page in jsdom with animation durations short enough for tests.
+ * @param {{speed?: string, exitSpeed?: string}} [durations]
+ * @returns {Promise<{dom: JSDOM, document: Document, chatMessages: HTMLElement}>}
+ */
+async function openOverlayPage(durations = {}) {
+    const { speed = "1ms", exitSpeed = "1ms" } = durations;
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    const page = template.replaceAll(OVERLAY_PORT_PLACEHOLDER, String(DEFAULT_OVERLAY_PORT));
+    const dom = new JSDOM(page, {
+        runScripts: "dangerously",
+        url: `http://127.0.0.1:${overlayPort}/chatwidget`,
+        beforeParse(window) {
+            window.WebSocket = class extends WebSocket {
+                constructor() {
+                    super(`ws://127.0.0.1:${overlayPort}`);
+                }
+            };
+            window.console = { log() {}, error: console.error, warn: console.warn };
+        }
+    });
+    const document = dom.window.document;
+    const chatMessages = document.getElementById("chat-messages");
+    // The page resolves these properties before it picks a fallback timer, so an inline
+    // override here drives the timers exactly as a stylesheet change would.
+    chatMessages.style.setProperty("--animation-speed", speed);
+    chatMessages.style.setProperty("--animation-exit-speed", exitSpeed);
+    await waitForClientCount(1);
+    return { dom, document, chatMessages };
+}
+
+/**
+ * Appends one message through the page's own renderer.
+ * @param {import("jsdom").DOMWindow} window
+ * @param {{id?: string, userID?: string, text?: string}} [message]
+ * @returns {string} the message ID
+ */
+function renderMessage(window, message = {}) {
+    messageSequence += 1;
+    const id = message.id ?? `message-${messageSequence}`;
+    const userID = message.userID ?? "synthetic-chatter";
+    const text = message.text ?? "hello overlay";
+    window.addMessage({
+        chatter_user_id: userID,
+        color: null,
+        message_id: id,
+        message: { fragments: [{ type: "text", text }] }
+    }, "synthetic-chatter", text, []);
+    return id;
+}
+
+/**
+ * Closes the page and every overlay socket it opened.
+ * @param {{dom: JSDOM}} page
+ */
+async function closeOverlayPage(page) {
+    for (const connection of [...websockets]) {
+        connection.close();
+    }
+    page.dom.window.close();
+    await waitForClientCount(0);
+}
+
+test("an incoming message starts its entry animation in the same task", async () => {
+    const page = await openOverlayPage();
+    try {
+        renderMessage(page.dom.window, { id: "entry" });
+
+        const message = page.document.querySelector(".chat-message");
+        assert.ok(message, "the message is appended");
+        assert.ok(
+            message.classList.contains("chat-message-visible"),
+            "the visible class lands without waiting for a timer"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a deleted message animates out before it is removed", async () => {
+    const page = await openOverlayPage({ exitSpeed: "60ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(
+            message.classList.contains("chat-message-exiting"),
+            "the message is marked as leaving"
+        );
+        assert.ok(message.isConnected, "the node survives the start of the exit");
+        await waitFor(() => !message.isConnected, "the message to be removed after the exit");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a second delete during the exit does not cut it short", async () => {
+    const page = await openOverlayPage({ exitSpeed: "60ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(message.isConnected, "the duplicate delete leaves the node to finish its exit");
+        await waitFor(() => !message.isConnected, "the message to be removed once");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("transitionend removes the message without waiting for the fallback", async () => {
+    // Longer than the waitFor timeout, so only the event can finish the removal in time.
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+        message.dispatchEvent(new page.dom.window.TransitionEvent("transitionend", {
+            bubbles: true,
+            propertyName: "grid-template-rows"
+        }));
+
+        await waitFor(() => !message.isConnected, "the transition end to remove the message");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a zero exit duration removes a deleted message promptly", async () => {
+    const page = await openOverlayPage({ exitSpeed: "0ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        assert.ok(message.classList.contains("chat-message-exiting"), "the exit still runs");
+        await waitFor(() => !message.isConnected, "the message to be removed without motion");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the message cap exits the oldest live message and skips one already exiting", async () => {
+    const page = await openOverlayPage({ exitSpeed: "5000ms" });
+    try {
+        const oldestID = renderMessage(page.dom.window);
+        for (let index = 1; index < 30; index += 1) {
+            renderMessage(page.dom.window);
+        }
+        assert.equal(page.chatMessages.children.length, 30, "the cap allows 30 messages");
+
+        // The 31st message pushes the oldest out.
+        renderMessage(page.dom.window);
+        const oldest = page.document.querySelector(`.chat-message[messageID="${oldestID}"]`);
+        assert.ok(oldest.classList.contains("chat-message-exiting"), "the oldest message exits");
+        assert.equal(
+            page.document.querySelectorAll(".chat-message-exiting").length,
+            1,
+            "only the oldest message exits"
+        );
+
+        // A message still exiting must not be picked again while it collapses.
+        renderMessage(page.dom.window);
+        assert.equal(
+            page.document.querySelectorAll(".chat-message-exiting").length,
+            2,
+            "the next oldest message exits instead of the one in flight"
+        );
+        assert.ok(oldest.isConnected, "the first exiting message is left to finish");
+        assert.equal(
+            page.chatMessages.children.length,
+            32,
+            "the cap counts live messages, not exiting ones"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the overlay stylesheet ships the motion contract", async () => {
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+
+    assert.ok(template.includes("@keyframes chat-message-enter"), "the entry keyframes exist");
+    assert.ok(template.includes("@keyframes chat-message-exit"), "the exit keyframes exist");
+    assert.ok(
+        template.includes("chat-message-enter-horizontal")
+            && template.includes("chat-message-exit-horizontal"),
+        "the horizontal layout has its own keyframes"
+    );
+    assert.ok(template.includes("--animation-distance"), "the travel distance is a property");
+    assert.ok(template.includes("--animation-exit-speed"), "the exit speed is a property");
+    assert.ok(
+        template.includes("offsetHeight"),
+        "the entry start frame is forced instead of timed"
+    );
+    assert.ok(
+        !template.includes("setTimeout(() => newMessage"),
+        "no timer gates the entry class"
+    );
+
+    const reducedMotion = template.indexOf("@media (prefers-reduced-motion: reduce)");
+    assert.notEqual(reducedMotion, -1, "a reduced motion query exists");
+    const reducedMotionBlock = template.slice(reducedMotion, reducedMotion + 200);
+    assert.ok(
+        reducedMotionBlock.includes("--animation-speed: 0ms")
+            && reducedMotionBlock.includes("--animation-exit-speed: 0ms"),
+        "reduced motion zeroes both durations"
+    );
+});
+
 test("a directly opened overlay page falls back to loopback and the default port", async () => {
     await resetRegistry();
     const template = await readFile(CHATWIDGET_PATH, "utf8");

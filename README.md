@@ -139,6 +139,27 @@ To display the chat widget in OBS Studio:
 
 The default allowlist covers `http://127.0.0.1:8081`, `http://localhost:8081`, and local file sources. Loading the overlay from another machine (`http://192.168.1.10:8081`) or through a local TLS proxy (`https://localhost:8081`) needs that page origin in `OVERLAY_ALLOWED_ORIGINS`. The server logs each refused origin, so it can be copied into the variable.
 
+### Tuning the message animation
+
+Messages slide in and slide back out when they are removed. Three CSS custom properties control the motion:
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `--animation-speed` | `300ms` | Entry duration. |
+| `--animation-exit-speed` | `200ms` | Removal duration. |
+| `--animation-distance` | `0.5rem` | Travel distance of the slide. |
+
+Set them in the **Custom CSS** field of the browser source. This example turns every animation off:
+
+```css
+#chat-messages {
+    --animation-speed: 0ms;
+    --animation-exit-speed: 0ms;
+}
+```
+
+The page also honors `prefers-reduced-motion: reduce` and zeroes both durations itself. An OBS browser source follows the host operating system setting. Use the custom CSS override when the source still animates.
+
 ---
 
 ## Prerequisites
