@@ -1,0 +1,663 @@
+import { getMonotonicMs, safeRotateIndex } from "./timeUtils.js";
+
+export const MIN_INTERVAL_MINUTES = 1;
+export const MAX_INTERVAL_MINUTES = 1440;
+export const DEFAULT_ACTIVITY_WINDOW_MINUTES = 10;
+export const DEFAULT_MIN_POST_GAP_MS = 20 * 1000;
+export const DEFAULT_RETRY_DELAY_MS = 30 * 1000;
+export const DEFAULT_MAX_RETRIES = 3;
+export const MAX_QUEUE_LENGTH = 20;
+export const DEFAULT_MAX_JITTER_MS = 60 * 1000;
+export const FALLBACK_INTERVAL_MS = 20 * 60 * 1000;
+export const DEFAULT_LIST_MAX_LENGTH = 400;
+export const MINUTE_MS = 60 * 1000;
+
+/**
+ * Commands used by the built-in rotation when no command is marked timed.
+ * Kept for backward compatibility with the previous hardcoded rotation.
+ * @type {readonly string[]}
+ */
+export const FALLBACK_COMMANDS = Object.freeze([
+    "discord",
+    "kofi",
+    "socials2",
+    "socials1",
+    "links",
+    "patreon",
+    "youtube",
+    "archives"
+]);
+
+/**
+ * Check whether a whole-minute interval is inside the accepted bounds.
+ *
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function isValidIntervalMinutes(value) {
+    return Number.isInteger(value) && value >= MIN_INTERVAL_MINUTES && value <= MAX_INTERVAL_MINUTES;
+}
+
+/**
+ * Decide whether the timed-message subsystem is enabled.
+ * Only the exact value false disables it.
+ *
+ * @param {string | undefined} rawValue
+ * @returns {boolean}
+ */
+export function isTimersEnabled(rawValue) {
+    if (rawValue === undefined || rawValue === null) {
+        return true;
+    }
+    return String(rawValue).trim().toLowerCase() !== "false";
+}
+
+/**
+ * Parse the activity window in minutes.
+ * Invalid values warn once and fall back to the default.
+ *
+ * @param {string | undefined} rawValue
+ * @param {Console} [logger=console]
+ * @returns {number}
+ */
+export function parseActivityWindowMinutes(rawValue, logger = console) {
+    if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+        return DEFAULT_ACTIVITY_WINDOW_MINUTES;
+    }
+
+    const trimmed = String(rawValue).trim();
+    if (!/^\d+$/.test(trimmed)) {
+        logger.warn(`[Timers] Invalid activity window "${trimmed}". Using ${DEFAULT_ACTIVITY_WINDOW_MINUTES} minutes.`);
+        return DEFAULT_ACTIVITY_WINDOW_MINUTES;
+    }
+
+    const minutes = Number(trimmed);
+    if (minutes <= 0) {
+        logger.warn(`[Timers] Activity window must be positive. Using ${DEFAULT_ACTIVITY_WINDOW_MINUTES} minutes.`);
+        return DEFAULT_ACTIVITY_WINDOW_MINUTES;
+    }
+    return minutes;
+}
+
+/**
+ * Render a timer list, trimmed to stay inside the chat budget.
+ *
+ * @param {Array<{tag: string, intervalMinutes: number}>} entries
+ * @param {number} [maxLength=DEFAULT_LIST_MAX_LENGTH]
+ * @returns {string}
+ */
+export function formatTimerList(entries, maxLength = DEFAULT_LIST_MAX_LENGTH) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+        return "";
+    }
+
+    const parts = entries.map((entry) => `!${entry.tag} (${entry.intervalMinutes} min)`);
+    const full = parts.join(", ");
+    if (full.length <= maxLength) {
+        return full;
+    }
+
+    let output = "";
+    let included = 0;
+    for (const part of parts) {
+        const remaining = parts.length - included - 1;
+        const suffix = remaining > 0 ? `, +${remaining} more` : "";
+        const candidate = output ? `${output}, ${part}` : part;
+        if (candidate.length + suffix.length > maxLength) {
+            break;
+        }
+        output = candidate;
+        included += 1;
+    }
+
+    if (!output) {
+        const suffix = `, +${parts.length - 1} more`;
+        const available = Math.max(1, maxLength - suffix.length);
+        return `${parts[0].slice(0, available)}${suffix}`;
+    }
+    return `${output}, +${parts.length - included} more`;
+}
+
+/**
+ * Validate command records into timer entries.
+ * The first record for a tag wins, and unusable records are skipped with a warning.
+ *
+ * @param {unknown[]} records
+ * @param {Console} logger
+ * @returns {{entries: Array<{tag: string, intervalMinutes: number}>, skipped: number}}
+ */
+function buildEntries(records, logger) {
+    const entries = [];
+    const seenTags = new Set();
+    let skipped = 0;
+
+    records.forEach((record, position) => {
+        if (!record || typeof record !== "object") {
+            logger.warn(`[Timers] Skipped non-object record at position ${position}.`);
+            skipped += 1;
+            return;
+        }
+        if (record.Timer !== "Yes") {
+            return;
+        }
+        const tag = typeof record.Tag === "string" ? record.Tag.trim() : "";
+        if (!tag) {
+            logger.warn(`[Timers] Skipped timed record at position ${position} without a tag.`);
+            skipped += 1;
+            return;
+        }
+        if (seenTags.has(tag)) {
+            logger.warn(`[Timers] Skipped duplicate timed tag "${tag}".`);
+            skipped += 1;
+            return;
+        }
+        if (typeof record.Response !== "string" || record.Response.trim() === "") {
+            logger.warn(`[Timers] Skipped timed tag "${tag}" without a response.`);
+            skipped += 1;
+            return;
+        }
+        if (!isValidIntervalMinutes(record.IntervalMinutes)) {
+            logger.warn(`[Timers] Skipped timed tag "${tag}" with an invalid interval.`);
+            skipped += 1;
+            return;
+        }
+        seenTags.add(tag);
+        entries.push({
+            tag,
+            intervalMinutes: record.IntervalMinutes,
+            nextHandle: null,
+            retryHandle: null,
+            nextDueMs: 0,
+            retries: 0
+        });
+    });
+
+    return { entries, skipped };
+}
+
+/**
+ * Own the interval timers for timed chat messages.
+ * Every dependency is injectable so tests can drive time and delivery.
+ */
+export class TimedMessagesScheduler {
+    /**
+     * @param {object} [options]
+     * @param {(tag: string) => unknown} [options.post]
+     * @param {() => Promise<unknown[]>} [options.readRecords]
+     * @param {() => boolean} [options.isLive]
+     * @param {() => boolean} [options.isActivityFresh]
+     * @param {() => boolean} [options.isEventMode]
+     * @param {() => number} [options.now]
+     * @param {Function} [options.setTimeoutFn]
+     * @param {Function} [options.clearTimeoutFn]
+     * @param {() => number} [options.random]
+     * @param {Console} [options.logger]
+     * @param {number} [options.minPostGapMs]
+     * @param {number} [options.retryDelayMs]
+     * @param {number} [options.maxRetries]
+     * @param {number} [options.maxQueueLength]
+     * @param {number} [options.maxJitterMs]
+     * @param {number} [options.fallbackIntervalMs]
+     * @param {readonly string[]} [options.fallbackCommands]
+     */
+    constructor(options = {}) {
+        this.post = options.post || (() => {});
+        this.readRecords = options.readRecords || (async () => []);
+        this.isLive = options.isLive || (() => false);
+        this.isActivityFresh = options.isActivityFresh || (() => true);
+        this.isEventMode = options.isEventMode || (() => false);
+        this.now = options.now || getMonotonicMs;
+        this.setTimeoutFn = options.setTimeoutFn || setTimeout;
+        this.clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
+        this.random = options.random || Math.random;
+        this.logger = options.logger || console;
+        this.minPostGapMs = options.minPostGapMs ?? DEFAULT_MIN_POST_GAP_MS;        this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+        this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+        this.maxQueueLength = options.maxQueueLength ?? MAX_QUEUE_LENGTH;
+        this.maxJitterMs = options.maxJitterMs ?? DEFAULT_MAX_JITTER_MS;
+        this.fallbackIntervalMs = options.fallbackIntervalMs ?? FALLBACK_INTERVAL_MS;
+        this.fallbackCommands = options.fallbackCommands || FALLBACK_COMMANDS;
+
+        this.entries = [];
+        this.fallback = null;
+        this.fallbackIndex = 0;
+        this.queue = [];
+        this.queueTimer = null;
+        this.lastPostAtMs = null;
+        this.paused = false;
+        this.started = false;
+        this.stopped = true;
+    }
+
+    /**
+     * Load records and arm timers.
+     * Passed records bypass the reader, which the tests use.
+     *
+     * @param {unknown[]} [records]
+     * @returns {Promise<{entries: Array<{tag: string, intervalMinutes: number}>, skipped: number, usedFallback: boolean}>}
+     */
+    async start(records) {
+        this.#clearAllTimers();
+        this.entries = [];
+        this.fallback = null;
+        this.started = true;
+        this.stopped = false;
+        this.paused = this.isEventMode() === true;
+
+        let loaded = records;
+        if (loaded === undefined) {
+            try {
+                loaded = await this.readRecords();
+            } catch (error) {
+                this.logger.warn("[Timers] Could not read the command list; using the built-in rotation.", error);
+                loaded = null;
+            }
+        }
+
+        let skipped = 0;
+        if (Array.isArray(loaded)) {
+            const built = buildEntries(loaded, this.logger);
+            this.entries = built.entries;
+            skipped = built.skipped;
+        } else {
+            this.logger.warn("[Timers] Command list is not an array; using the built-in rotation.");
+        }
+
+        if (this.entries.length > 0) {
+            for (const entry of this.entries) {
+                this.#armEntry(entry);
+            }
+        } else {
+            this.#enterFallbackMode();
+        }
+
+        return { entries: this.list(), skipped, usedFallback: this.isFallbackActive() };
+    }
+
+    /**
+     * Stop every timer and pending post.
+     *
+     * @returns {void}
+     */
+    stop() {
+        this.#clearAllTimers();
+        this.entries = [];
+        this.fallback = null;
+        this.started = false;
+        this.stopped = true;
+        this.paused = false;
+    }
+
+    /**
+     * Clear entry timers and the pending queue without unloading entries.
+     *
+     * @returns {void}
+     */
+    pause() {
+        this.paused = true;
+        for (const entry of this.entries) {
+            this.#clearItemTimers(entry);
+        }
+        this.#clearFallbackTimers();
+        this.#clearQueue();
+    }
+
+    /**
+     * Arm fresh full intervals after a pause.
+     *
+     * @returns {void}
+     */
+    resume() {
+        this.paused = false;
+        if (!this.started || this.stopped) {
+            return;
+        }
+        if (this.fallback) {
+            this.#armFallback(true);
+            return;
+        }
+        for (const entry of this.entries) {
+            this.#armEntry(entry, true);
+        }
+    }
+
+    /**
+     * Arm one entry, replacing any existing entry with that tag.
+     *
+     * @param {string} tag
+     * @param {number} intervalMinutes
+     * @returns {boolean}
+     */
+    startEntry(tag, intervalMinutes) {
+        if (!isValidIntervalMinutes(intervalMinutes)) {
+            return false;
+        }
+        const existing = this.entries.find((entry) => entry.tag === tag);
+        if (existing) {
+            this.#clearItemTimers(existing);
+            this.#dropQueuedItem(existing);
+            existing.intervalMinutes = intervalMinutes;
+            this.#armEntry(existing, true);
+            return true;
+        }
+
+        if (this.fallback) {
+            this.#clearFallbackTimers();
+            this.#dropQueuedItem(this.fallback);
+            this.fallback = null;
+        }
+
+        const entry = { tag, intervalMinutes, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+        this.entries.push(entry);
+        this.#armEntry(entry, true);
+        return true;
+    }
+
+    /**
+     * Remove one entry and any post it has queued.
+     *
+     * @param {string} tag
+     * @returns {boolean}
+     */
+    stopEntry(tag) {
+        const index = this.entries.findIndex((entry) => entry.tag === tag);
+        if (index === -1) {
+            return false;
+        }
+        const [entry] = this.entries.splice(index, 1);
+        this.#clearItemTimers(entry);
+        this.#dropQueuedItem(entry);
+
+        if (this.entries.length === 0 && this.started && !this.stopped) {
+            this.#enterFallbackMode();
+        }
+        return true;
+    }
+
+    /**
+     * @returns {boolean}
+     */
+    isFallbackActive() {
+        return this.fallback !== null;
+    }
+
+    /**
+     * @returns {Array<{tag: string, intervalMinutes: number}>}
+     */
+    list() {
+        return this.entries.map(({ tag, intervalMinutes }) => ({ tag, intervalMinutes }));
+    }
+
+    /**
+     * Enable the fallback rotation without arming a timer.
+     * Used by the manual fallback tick when the bot is not running as the main module.
+     *
+     * @returns {void}
+     */
+    enableFallback() {
+        if (this.fallback) {
+            return;
+        }
+        this.#clearQueue();
+        this.fallback = { fallback: true, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+    }
+
+    /**
+     * Run one fallback rotation tick now.
+     *
+     * @param {(tag: string) => unknown} [postFn]
+     * @returns {boolean} true when a post was queued
+     */
+    tickFallback(postFn) {
+        if (!this.fallback) {
+            if (this.entries.length > 0) {
+                return false;
+            }
+            this.enableFallback();
+        }
+        if (this.paused) {
+            return false;
+        }
+        if (!this.#gateOpen()) {
+            return false;
+        }
+        if (this.fallbackCommands.length === 0) {
+            return false;
+        }
+
+        const tag = this.fallbackCommands[this.fallbackIndex];
+        this.fallbackIndex = safeRotateIndex(this.fallbackIndex, this.fallbackCommands.length);
+        this.#enqueue(this.fallback, tag, postFn || this.post);
+        return true;
+    }
+
+    /**
+     * @returns {boolean}
+     */
+    #gateOpen() {
+        return this.isLive() === true && this.isActivityFresh() === true;
+    }
+
+    /**
+     * @param {string} item
+     * @returns {void}
+     */
+    #enterFallbackMode() {
+        this.#clearQueue();
+        if (!this.fallback) {
+            this.fallback = { fallback: true, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+        }
+        this.#armFallback();
+    }
+
+    /**
+     * @param {boolean} [resetDue]
+     * @returns {void}
+     */
+    #armFallback(resetDue = false) {
+        if (!this.fallback || !this.started || this.stopped || this.paused) {
+            return;
+        }
+        this.#armItem(this.fallback, this.fallbackIntervalMs, resetDue);
+    }
+
+    /**
+     * @param {{tag: string, intervalMinutes: number}} entry
+     * @param {boolean} [resetDue]
+     * @returns {void}
+     */
+    #armEntry(entry, resetDue = false) {
+        if (!this.started || this.stopped || this.paused) {
+            return;
+        }
+        this.#armItem(entry, entry.intervalMinutes * MINUTE_MS, resetDue);
+    }
+
+    /**
+     * @param {object} item
+     * @param {number} intervalMs
+     * @param {boolean} [resetDue]
+     * @returns {void}
+     */
+    #armItem(item, intervalMs, resetDue = false) {
+        this.#clearItemTimers(item);
+        const jitter = this.maxJitterMs > 0 ? Math.floor(this.random() * this.maxJitterMs) : 0;
+        const base = resetDue || item.nextDueMs === 0 ? this.now() : item.nextDueMs;
+        item.nextDueMs = base + intervalMs + jitter;
+        const delay = Math.max(0, item.nextDueMs - this.now());
+        item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), delay);
+    }
+
+    /**
+     * @param {object} item
+     * @param {number} intervalMs
+     * @returns {void}
+     */
+    #onDue(item, intervalMs) {
+        item.nextHandle = null;
+        item.retryHandle = null;
+        if (!this.started || this.stopped || this.paused) {
+            return;
+        }
+
+        if (this.#gateOpen()) {
+            item.retries = 0;
+            this.#postFromItem(item);
+            item.nextDueMs += intervalMs;
+            const delay = Math.max(0, item.nextDueMs - this.now());
+            item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), delay);
+            return;
+        }
+
+        if (item.retries < this.maxRetries) {
+            item.retries += 1;
+            this.logger.warn(`[Timers] ${this.#label(item)} is blocked; retry ${item.retries} of ${this.maxRetries}.`);
+            item.retryHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), this.retryDelayMs);
+            return;
+        }
+
+        this.logger.warn(`[Timers] Post for ${this.#label(item)} dropped after ${this.maxRetries} retries.`);
+        item.retries = 0;
+        item.nextDueMs = this.now() + intervalMs;
+        item.nextHandle = this.setTimeoutFn(() => this.#onDue(item, intervalMs), intervalMs);
+    }
+
+    /**
+     * @param {object} item
+     * @returns {void}
+     */
+    #postFromItem(item) {
+        if (item.fallback) {
+            if (this.fallbackCommands.length === 0) {
+                return;
+            }
+            const tag = this.fallbackCommands[this.fallbackIndex];
+            this.fallbackIndex = safeRotateIndex(this.fallbackIndex, this.fallbackCommands.length);
+            this.#enqueue(item, tag, this.post);
+            return;
+        }
+        this.#enqueue(item, item.tag, this.post);
+    }
+
+    /**
+     * @param {object} item
+     * @returns {string}
+     */
+    #label(item) {
+        return item.fallback ? "the built-in rotation" : `"!${item.tag}"`;
+    }
+
+    /**
+     * @param {object} item
+     * @param {string} tag
+     * @param {(tag: string) => unknown} postFn
+     * @returns {void}
+     */
+    #enqueue(item, tag, postFn) {
+        if (this.queue.length >= this.maxQueueLength) {
+            this.logger.warn(`[Timers] Post for "!${tag}" dropped because the queue is full.`);
+            return;
+        }
+        this.queue.push({ item, tag, post: postFn });
+        this.#drain();
+    }
+
+    /**
+     * @returns {void}
+     */
+    #drain() {
+        if (this.queueTimer) {
+            return;
+        }
+        if (this.queue.length === 0) {
+            return;
+        }
+
+        const wait = this.lastPostAtMs === null
+            ? 0
+            : Math.max(0, this.minPostGapMs - (this.now() - this.lastPostAtMs));
+        if (wait > 0) {
+            this.queueTimer = this.setTimeoutFn(() => {
+                this.queueTimer = null;
+                this.#drain();
+            }, wait);
+            return;
+        }
+
+        const next = this.queue.shift();
+        this.lastPostAtMs = this.now();
+        try {
+            Promise.resolve(next.post(next.tag)).catch((error) => {
+                this.logger.error(`[Timers] Failed to post "!${next.tag}":`, error);
+            });
+        } catch (error) {
+            this.logger.error(`[Timers] Failed to post "!${next.tag}":`, error);
+        }
+
+        if (this.queue.length > 0) {
+            this.queueTimer = this.setTimeoutFn(() => {
+                this.queueTimer = null;
+                this.#drain();
+            }, this.minPostGapMs);
+        }
+    }
+
+    /**
+     * @param {object} item
+     * @returns {void}
+     */
+    #dropQueuedItem(item) {
+        this.queue = this.queue.filter((queued) => queued.item !== item);
+        if (this.queue.length === 0 && this.queueTimer) {
+            this.clearTimeoutFn(this.queueTimer);
+            this.queueTimer = null;
+        }
+    }
+
+    /**
+     * @returns {void}
+     */
+    #clearQueue() {
+        if (this.queueTimer) {
+            this.clearTimeoutFn(this.queueTimer);
+            this.queueTimer = null;
+        }
+        this.queue = [];
+    }
+
+    /**
+     * @param {object} item
+     * @returns {void}
+     */
+    #clearItemTimers(item) {
+        if (item.nextHandle) {
+            this.clearTimeoutFn(item.nextHandle);
+            item.nextHandle = null;
+        }
+        if (item.retryHandle) {
+            this.clearTimeoutFn(item.retryHandle);
+            item.retryHandle = null;
+        }
+    }
+
+    /**
+     * @returns {void}
+     */
+    #clearFallbackTimers() {
+        if (this.fallback) {
+            this.#clearItemTimers(this.fallback);
+        }
+    }
+
+    /**
+     * @returns {void}
+     */
+    #clearAllTimers() {
+        for (const entry of this.entries) {
+            this.#clearItemTimers(entry);
+        }
+        this.#clearFallbackTimers();
+        this.#clearQueue();
+        this.lastPostAtMs = null;
+    }
+}

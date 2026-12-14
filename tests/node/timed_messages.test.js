@@ -1,0 +1,456 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+    DEFAULT_ACTIVITY_WINDOW_MINUTES,
+    FALLBACK_COMMANDS,
+    MAX_INTERVAL_MINUTES,
+    MAX_QUEUE_LENGTH,
+    MIN_INTERVAL_MINUTES,
+    TimedMessagesScheduler,
+    formatTimerList,
+    isTimersEnabled,
+    isValidIntervalMinutes,
+    parseActivityWindowMinutes
+} from "../../TimedMessagesHelper.js";
+
+const MINUTE_MS = 60 * 1000;
+const GAP_MS = 20 * 1000;
+const RETRY_MS = 30 * 1000;
+
+const TEMP_DIRECTORY = fs.mkdtempSync(path.join(os.tmpdir(), "timed-messages-"));
+const COMMAND_FILE = path.join(TEMP_DIRECTORY, "command_List.json");
+process.env.NODE_ENV = "test";
+process.env.EVENT_MODE_PATH = path.join(TEMP_DIRECTORY, "eventMode.json");
+process.env.COMMAND_LIST_PATH = COMMAND_FILE;
+
+const kiaraBot = await import("../../Kiara_bot.js");
+
+/**
+ * Build deterministic timer fakes and a controllable clock.
+ *
+ * @returns {{clock: {value: number}, setTimeoutFn: Function, clearTimeoutFn: Function, advance: Function, pending: Function}}
+ */
+function createFakeTimers() {
+    const clock = { value: 0 };
+    let nextId = 1;
+    const timers = new Map();
+
+    const setTimeoutFn = (callback, delay) => {
+        const id = nextId;
+        nextId += 1;
+        timers.set(id, { callback, due: clock.value + delay });
+        return id;
+    };
+
+    const clearTimeoutFn = (id) => {
+        timers.delete(id);
+    };
+
+    const advance = (milliseconds) => {
+        clock.value += milliseconds;
+        let processed = 0;
+        let dueTimer = true;
+        while (dueTimer && processed < 1000) {
+            dueTimer = false;
+            for (const [id, timer] of [...timers]) {
+                if (timer.due <= clock.value) {
+                    timers.delete(id);
+                    timer.callback();
+                    processed += 1;
+                    dueTimer = true;
+                    break;
+                }
+            }
+        }
+        if (processed >= 1000) {
+            throw new Error("Fake timers did not settle");
+        }
+    };
+
+    return {
+        clock,
+        setTimeoutFn,
+        clearTimeoutFn,
+        advance,
+        pending: () => timers.size
+    };
+}
+
+/**
+ * Build a scheduler wired to fakes.
+ *
+ * @param {object} [overrides]
+ * @returns {{scheduler: TimedMessagesScheduler, timers: object, posted: string[], warnings: string[]}}
+ */
+function createScheduler(overrides = {}) {
+    const timers = createFakeTimers();
+    const posted = [];
+    const warnings = [];
+    const logger = {
+        info: () => {},
+        warn: (message) => warnings.push(String(message)),
+        error: (message) => warnings.push(String(message))
+    };
+    const scheduler = new TimedMessagesScheduler({
+        post: (tag) => { posted.push(tag); },
+        isLive: () => true,
+        isActivityFresh: () => true,
+        isEventMode: () => false,
+        now: () => timers.clock.value,
+        setTimeoutFn: timers.setTimeoutFn,
+        clearTimeoutFn: timers.clearTimeoutFn,
+        random: () => 0,
+        logger,
+        ...overrides
+    });
+    return { scheduler, timers, posted, warnings };
+}
+
+function timedRecord(tag, intervalMinutes, extra = {}) {
+    return { Index: "1", Tag: tag, Response: `Response ${tag}`, Timer: "Yes", IntervalMinutes: intervalMinutes, ...extra };
+}
+
+test.beforeEach(() => {
+    fs.writeFileSync(COMMAND_FILE, "[]");
+});
+
+test.afterEach(() => {
+    kiaraBot.timedMessagesScheduler.stop();
+});
+
+test("isValidIntervalMinutes enforces whole minutes inside the bounds", () => {
+    assert.equal(isValidIntervalMinutes(MIN_INTERVAL_MINUTES), true);
+    assert.equal(isValidIntervalMinutes(MAX_INTERVAL_MINUTES), true);
+    assert.equal(isValidIntervalMinutes(0), false);
+    assert.equal(isValidIntervalMinutes(MAX_INTERVAL_MINUTES + 1), false);
+    assert.equal(isValidIntervalMinutes(1.5), false);
+    assert.equal(isValidIntervalMinutes("10"), false);
+});
+
+test("isTimersEnabled disables only the exact false value", () => {
+    assert.equal(isTimersEnabled(undefined), true);
+    assert.equal(isTimersEnabled(""), true);
+    assert.equal(isTimersEnabled("true"), true);
+    assert.equal(isTimersEnabled("FALSE"), false);
+    assert.equal(isTimersEnabled("false"), false);
+});
+
+test("parseActivityWindowMinutes accepts positive integers and warns on invalid input", () => {
+    const warnings = [];
+    const logger = { warn: (message) => warnings.push(message) };
+
+    assert.equal(parseActivityWindowMinutes(undefined, logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(parseActivityWindowMinutes("", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(parseActivityWindowMinutes("25", logger), 25);
+    assert.equal(parseActivityWindowMinutes("999999", logger), 999999);
+
+    assert.equal(parseActivityWindowMinutes("0", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(parseActivityWindowMinutes("1.5", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(parseActivityWindowMinutes("abc", logger), DEFAULT_ACTIVITY_WINDOW_MINUTES);
+    assert.equal(warnings.length, 3);
+});
+
+test("load keeps the first duplicate and skips unusable records with a warning", async () => {
+    const { scheduler, warnings } = createScheduler();
+    const result = await scheduler.start([
+        timedRecord("alpha", 10),
+        { Tag: "plain", Response: "Plain", Timer: "No" },
+        timedRecord("zero", 0),
+        timedRecord("string", "30"),
+        timedRecord("empty", 5, { Response: "   " }),
+        timedRecord("alpha", 20, { Response: "Duplicate" }),
+        { Response: "No tag", Timer: "Yes", IntervalMinutes: 10 }
+    ]);
+
+    assert.deepEqual(result.entries, [{ tag: "alpha", intervalMinutes: 10 }]);
+    assert.equal(result.usedFallback, false);
+    assert.equal(warnings.length, 5);
+});
+
+test("start with no timed records arms the fallback rotation", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    const result = await scheduler.start([]);
+
+    assert.equal(result.usedFallback, true);
+    assert.equal(scheduler.isFallbackActive(), true);
+
+    timers.advance(20 * MINUTE_MS);
+    assert.deepEqual(posted, [FALLBACK_COMMANDS[0]]);
+
+    timers.advance(20 * MINUTE_MS);
+    assert.deepEqual(posted, [FALLBACK_COMMANDS[0], FALLBACK_COMMANDS[1]]);
+
+    scheduler.stop();
+});
+
+test("an entry posts only while chat activity is fresh", async () => {
+    let activityFresh = false;
+    const { scheduler, timers, posted } = createScheduler({ isActivityFresh: () => activityFresh });
+    await scheduler.start([timedRecord("links", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+
+    activityFresh = true;
+    timers.advance(RETRY_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    scheduler.stop();
+});
+
+test("a closed gate retries three times and then waits for the next interval", async () => {
+    let live = false;
+    const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });
+    await scheduler.start([timedRecord("links", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+    assert.equal(timers.pending(), 1);
+
+    timers.advance(RETRY_MS);
+    timers.advance(RETRY_MS);
+    assert.deepEqual(posted, []);
+
+    timers.advance(RETRY_MS);
+    assert.deepEqual(posted, []);
+    assert.equal(warnings.some((warning) => warning.includes("dropped")), true);
+
+    live = true;
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    scheduler.stop();
+});
+
+test("near-simultaneous posts are spaced by the minimum gap", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    await scheduler.start([timedRecord("one", 10), timedRecord("two", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, ["one"]);
+
+    timers.advance(GAP_MS - 1);
+    assert.deepEqual(posted, ["one"]);
+
+    timers.advance(1);
+    assert.deepEqual(posted, ["one", "two"]);
+
+    scheduler.stop();
+});
+
+test("the pending queue is bounded and overflow drops with a warning", async () => {
+    const { scheduler, timers, posted, warnings } = createScheduler();
+    const records = [];
+    for (let index = 0; index <= MAX_QUEUE_LENGTH + 1; index += 1) {
+        records.push(timedRecord(`tag${index}`, 10));
+    }
+
+    await scheduler.start(records);
+    timers.advance(10 * MINUTE_MS);
+    assert.equal(posted.length, 1);
+
+    for (let index = 0; index < MAX_QUEUE_LENGTH; index += 1) {
+        timers.advance(GAP_MS);
+    }
+    assert.equal(posted.length, MAX_QUEUE_LENGTH + 1);
+    assert.equal(warnings.some((warning) => warning.includes("queue is full")), true);
+
+    scheduler.stop();
+});
+
+test("pause clears entry timers and the queue, and resume re-arms a full interval", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    await scheduler.start([timedRecord("one", 10), timedRecord("two", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, ["one"]);
+
+    scheduler.pause();
+    assert.equal(timers.pending(), 0);
+
+    timers.advance(30 * MINUTE_MS);
+    assert.deepEqual(posted, ["one"]);
+
+    scheduler.resume();
+    timers.advance(10 * MINUTE_MS);
+    assert.equal(posted.length, 2);
+
+    scheduler.stop();
+});
+
+test("removing an entry drops its queued post and the last removal restores the fallback", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    await scheduler.start([timedRecord("one", 10), timedRecord("two", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    assert.deepEqual(posted, ["one"]);
+
+    scheduler.stopEntry("two");
+    timers.advance(GAP_MS);
+    assert.deepEqual(posted, ["one"]);
+    assert.equal(scheduler.isFallbackActive(), false);
+
+    scheduler.stopEntry("one");
+    assert.equal(scheduler.isFallbackActive(), true);
+
+    scheduler.stop();
+});
+
+test("stop clears everything", async () => {
+    const { scheduler, timers, posted } = createScheduler();
+    await scheduler.start([timedRecord("one", 10)]);
+
+    scheduler.stop();
+    assert.equal(timers.pending(), 0);
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, []);
+});
+
+test("formatTimerList truncates near the chat budget", () => {
+    const entries = [];
+    for (let index = 0; index < 40; index += 1) {
+        entries.push({ tag: `command-tag-${index}`, intervalMinutes: 10 });
+    }
+
+    const line = formatTimerList(entries, 400);
+    assert.equal(line.length <= 400, true);
+    assert.equal(line.includes("more"), true);
+
+    const narrow = formatTimerList(entries, 20);
+    assert.equal(narrow.length <= 20, true);
+    assert.equal(narrow.includes("more"), true);
+
+    assert.equal(formatTimerList([], 400), "");
+});
+
+test("the event-mode allowlist still blocks timer commands", async () => {
+    const { shouldProcessChatCommand } = await import("../../EventModeHelper.js");
+
+    for (const command of ["!timeradd", "!timerremove", "!timerlist"]) {
+        assert.equal(shouldProcessChatCommand(command, true), false);
+        assert.equal(shouldProcessChatCommand(command, false), true);
+    }
+});
+
+test("performGracefulExit stops the timed message scheduler", async () => {
+    const { scheduler, timers } = createScheduler();
+    kiaraBot.setTimedMessagesScheduler(scheduler);
+    await scheduler.start([timedRecord("one", 10)]);
+    assert.equal(timers.pending() > 0, true);
+
+    await kiaraBot.performGracefulExit({ exitProcess: false });
+    assert.equal(timers.pending(), 0);
+});
+
+test("timer commands reject unauthorized callers silently", async () => {
+    const replies = [];
+
+    for (const command of ["!timeradd", "!timerremove", "!timerlist"]) {
+        await kiaraBot.handleTimerCommand(command, [command], {
+            channel: "viewer",
+            ismod: false,
+            notify: (message) => replies.push(message)
+        });
+    }
+
+    assert.deepEqual(replies, []);
+});
+
+test("timer commands manage the command file", async () => {
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "links", Response: "Links here", Timer: "No", Command_Count: "1" }
+    ], null, 2));
+    await kiaraBot.timedMessagesScheduler.start([]);
+
+    const replies = [];
+    const notify = (message) => replies.push(message);
+    const context = { channel: "moderator", ismod: true, notify };
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "!Links", "15"], context);
+    let records = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
+    assert.equal(records[0].Timer, "Yes");
+    assert.equal(records[0].IntervalMinutes, 15);
+    assert.equal(replies.at(-1), "@moderator !links: every 15 min.");
+
+    await kiaraBot.handleTimerCommand("!timerlist", ["!timerlist"], context);
+    assert.equal(replies.at(-1), "@moderator timers: !links (15 min)");
+
+    await kiaraBot.handleTimerCommand("!timerremove", ["!timerremove", "links"], context);
+    records = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
+    assert.equal(records[0].Timer, "No");
+    assert.equal("IntervalMinutes" in records[0], false);
+    assert.equal(replies.at(-1), "@moderator !links off. Built-in rotation is active.");
+});
+
+test("timer command errors are specific and do not write", async () => {
+    const originalRecords = [
+        { Index: "1", Tag: "plain", Response: "Plain", Timer: "No" },
+        { Index: "2", Tag: "silent", Response: "  ", Timer: "No" }
+    ];
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify(originalRecords, null, 2));
+
+    const replies = [];
+    const context = { channel: "broadcaster", ismod: true, notify: (message) => replies.push(message) };
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd"], context);
+    assert.equal(replies.at(-1), "@broadcaster usage: !timeradd <tag> <1-1440>");
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "missing", "10"], context);
+    assert.equal(replies.at(-1), "@broadcaster unknown tag !missing.");
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "silent", "10"], context);
+    assert.equal(replies.at(-1), "@broadcaster !silent has no response.");
+
+    await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "plain", "0"], context);
+    assert.equal(replies.at(-1), "@broadcaster interval 1-1440.");
+
+    await kiaraBot.handleTimerCommand("!timerremove", ["!timerremove", "plain"], context);
+    assert.equal(replies.at(-1), "@broadcaster !plain not timed.");
+
+    const records = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
+    assert.deepEqual(records, originalRecords);
+});
+
+test("concurrent timer writes through the shared lock keep both records", async () => {
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "one", Response: "One", Timer: "No" },
+        { Index: "2", Tag: "two", Response: "Two", Timer: "No" }
+    ], null, 2));
+
+    const context = { channel: "broadcaster", ismod: true, notify: () => {} };
+
+    await Promise.all([
+        kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "one", "5"], context),
+        kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "two", "6"], context)
+    ]);
+
+    const records = JSON.parse(fs.readFileSync(COMMAND_FILE, "utf8"));
+    assert.equal(records[0].IntervalMinutes, 5);
+    assert.equal(records[1].IntervalMinutes, 6);
+});
+
+test("timer commands reply disabled when the kill switch is off", async () => {
+    const replies = [];
+    const previous = process.env.TIMED_MESSAGES_ENABLED;
+    process.env.TIMED_MESSAGES_ENABLED = "false";
+
+    try {
+        await kiaraBot.handleTimerCommand("!timerlist", ["!timerlist"], {
+            channel: "moderator",
+            ismod: true,
+            notify: (message) => replies.push(message)
+        });
+        assert.equal(replies.at(-1), "@moderator timers are disabled.");
+    } finally {
+        if (previous === undefined) {
+            delete process.env.TIMED_MESSAGES_ENABLED;
+        } else {
+            process.env.TIMED_MESSAGES_ENABLED = previous;
+        }
+    }
+});
