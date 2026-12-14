@@ -374,5 +374,65 @@ class WorkflowContractsTestCase(unittest.TestCase):
         )
 
 
+PAGES_WORKFLOW = "pages.yml"
+PINNED_ACTION_PATTERN = re.compile(r"@[0-9a-f]{40}$")
+
+
+class PagesWorkflowContractsTestCase(unittest.TestCase):
+    """Verify the Pages deploy workflow keeps validation and deploy separate."""
+
+    def setUp(self) -> None:
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.workflow_file = self.repo_root / ".github" / "workflows" / PAGES_WORKFLOW
+        self.content = self.workflow_file.read_text(encoding="utf-8")
+        self.jobs = extract_workflow_jobs(self.content)
+
+    def test_workflow_exists_with_validate_and_deploy_jobs(self) -> None:
+        self.assertTrue(self.workflow_file.exists())
+        self.assertIn("validate", self.jobs)
+        self.assertIn("deploy", self.jobs)
+
+    def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
+        uses_lines = [
+            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
+        ]
+        self.assertTrue(uses_lines)
+        for line in uses_lines:
+            self.assertRegex(line, PINNED_ACTION_PATTERN)
+
+    def test_checkout_disables_persisted_credentials(self) -> None:
+        self.assertIn("persist-credentials: false", self.content)
+
+    def test_workflow_level_permissions_are_read_only(self) -> None:
+        self.assertIn("\npermissions:\n  contents: read\n", self.content)
+
+    def test_validate_job_holds_no_deploy_permission(self) -> None:
+        validate = self.jobs["validate"]
+        self.assertIn("contents: read", validate)
+        self.assertNotIn("pages: write", validate)
+        self.assertNotIn("id-token: write", validate)
+
+    def test_validate_runs_the_artifact_checks(self) -> None:
+        validate = self.jobs["validate"]
+        self.assertIn("python scripts/check_public_site.py", validate)
+        self.assertIn("npm run lint", validate)
+        self.assertIn("upload-pages-artifact", validate)
+
+    def test_deploy_job_requires_validation_and_holds_deploy_permissions(self) -> None:
+        deploy = self.jobs["deploy"]
+        self.assertIn("needs: validate", deploy)
+        self.assertIn("pages: write", deploy)
+        self.assertIn("id-token: write", deploy)
+        self.assertIn("name: github-pages", deploy)
+
+    def test_concurrency_serializes_pages_deploys(self) -> None:
+        self.assertIn("group: pages", self.content)
+        self.assertIn("cancel-in-progress: false", self.content)
+
+    def test_trigger_is_limited_to_site_changes_and_manual_runs(self) -> None:
+        self.assertIn("workflow_dispatch", self.content)
+        self.assertIn("- 'site/**'", self.content)
+
+
 if __name__ == "__main__":
     unittest.main()
