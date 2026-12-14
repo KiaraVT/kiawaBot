@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { getBadgeVersion, resetBadgeCache, BADGE_CACHE_TTL_MS, BADGE_RETRY_MIN_INTERVAL_MS } from "../../Kiara_bot.js";
+import { getBadgeVersion, resetBadgeCache, setBadgeFetchDefaults, BADGE_CACHE_TTL_MS, BADGE_RETRY_MIN_INTERVAL_MS } from "../../Kiara_bot.js";
 
 const CHANNEL_IMAGE = "https://example.test/channel-badge.png";
 const GLOBAL_IMAGE = "https://example.test/global-badge.png";
@@ -213,4 +213,65 @@ test("a reset fences an in-flight badge load", async () => {
     });
     assert.equal((await getBadgeVersion("subscriber", "1", fetchers)).image_url_4x, UPDATED_IMAGE);
     assert.equal(calls.channel, 1);
+});
+
+test("cache durations stay at five minutes and 30 seconds", () => {
+    assert.equal(BADGE_CACHE_TTL_MS, 5 * 60 * 1000);
+    assert.equal(BADGE_RETRY_MIN_INTERVAL_MS, 30 * 1000);
+});
+
+test("a global fetch failure leaves no cache and retries both scopes", async () => {
+    resetBadgeCache();
+    const clock = createClock();
+    let channelCalls = 0;
+    let globalCalls = 0;
+    const options = {
+        now: clock.now,
+        async channel() {
+            channelCalls += 1;
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        async global() {
+            globalCalls += 1;
+            if (globalCalls === 1) {
+                throw new Error("global endpoint down");
+            }
+            return [];
+        }
+    };
+
+    assert.equal(await getBadgeVersion("subscriber", "1", options), undefined);
+    // the resolved channel scope must not count as a completed load
+    assert.equal(await getBadgeVersion("subscriber", "1", options), undefined);
+    assert.equal(channelCalls, 1);
+
+    clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+    assert.equal((await getBadgeVersion("subscriber", "1", options)).image_url_4x, CHANNEL_IMAGE);
+    assert.equal(channelCalls, 2);
+    assert.equal(globalCalls, 2);
+});
+
+test("default fetchers receive the broadcaster ID", async () => {
+    resetBadgeCache();
+    const calls = [];
+    setBadgeFetchDefaults({
+        async channel(broadcasterId) {
+            calls.push(["channel", broadcasterId]);
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
+        },
+        async global() {
+            calls.push(["global"]);
+            return [];
+        }
+    });
+
+    try {
+        const version = await getBadgeVersion("subscriber", "1", { now: () => 1000 });
+
+        assert.equal(version.image_url_4x, CHANNEL_IMAGE);
+        assert.deepEqual(calls, [["channel", process.env.BROADCASTER_ID], ["global"]]);
+    } finally {
+        setBadgeFetchDefaults();
+        resetBadgeCache();
+    }
 });

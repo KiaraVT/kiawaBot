@@ -597,8 +597,10 @@ export {
     processDuelQueue,
     getBadgeVersion,
     resetBadgeCache,
+    setBadgeFetchDefaults,
     BADGE_CACHE_TTL_MS,
-    BADGE_RETRY_MIN_INTERVAL_MS
+    BADGE_RETRY_MIN_INTERVAL_MS,
+    websockets
 };
 
 
@@ -738,6 +740,20 @@ function getGlobalBadges() {
     });
 }
 
+const badgeFetchDefaults = {
+    channel: (broadcasterId) => getChannelBadges(broadcasterId),
+    global: () => getGlobalBadges()
+};
+
+/**
+ * Replace the default badge fetchers.
+ * @param {Object} [fetchers] - Optional channel and global replacements. Omit to restore the Twitch fetchers.
+ */
+function setBadgeFetchDefaults(fetchers = {}) {
+    badgeFetchDefaults.channel = fetchers.channel || ((broadcasterId) => getChannelBadges(broadcasterId));
+    badgeFetchDefaults.global = fetchers.global || (() => getGlobalBadges());
+}
+
 async function loadBadges(channelFetcher, globalFetcher, generation, attemptedAt) {
     const channelBadges = await channelFetcher(broadcasterID);
     const globalBadges = await globalFetcher();
@@ -822,8 +838,8 @@ async function getBadgeVersion(set_id, version_id, options = {}) {
         const attemptAt = now();
         if (shouldLoadBadges(attemptAt)) {
             const generation = badgeCacheGeneration;
-            const channelFetcher = options.channel || getChannelBadges;
-            const globalFetcher = options.global || getGlobalBadges;
+            const channelFetcher = options.channel || badgeFetchDefaults.channel;
+            const globalFetcher = options.global || badgeFetchDefaults.global;
             badgesLastAttemptAt = attemptAt;
             // share one in-flight load so concurrent messages do not fetch twice
             badgesLoadPromise = loadBadges(channelFetcher, globalFetcher, generation, attemptAt)
