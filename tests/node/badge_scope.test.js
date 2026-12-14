@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import axios from "axios";
+
 const BROADCASTER_ID = "synthetic-broadcaster-id";
 process.env.BROADCASTER_ID = BROADCASTER_ID;
 
 const {
+    apiGetRequest,
+    authPipeline,
     getBadgeVersion,
     resetBadgeCache,
     setBadgeFetchDefaults,
@@ -212,7 +216,7 @@ test("freshness is measured from load completion", async () => {
     assert.equal(calls, 2);
 });
 
-test("failed refreshes report snapshot age and warn once when stale", async () => {
+test("failed refreshes report snapshot age and reset after recovery", async () => {
     resetBadgeCache();
     const clock = createClock();
     let failing = false;
@@ -233,8 +237,14 @@ test("failed refreshes report snapshot age and warn once when stale", async () =
     const logs = [];
     console.log = (...args) => logs.push(args.join(" "));
 
+    const refreshLogs = () => logs.filter((line) => line.startsWith("Badge refresh failed"));
+
     try {
         clock.advance(BADGE_CACHE_TTL_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
         await getBadgeVersion("subscriber", "1", options);
         await flushBackground();
 
@@ -246,9 +256,34 @@ test("failed refreshes report snapshot age and warn once when stale", async () =
         await getBadgeVersion("subscriber", "1", options);
         await flushBackground();
 
-        assert.equal(logs.filter((line) => line.includes("snapshot age")).length, 3);
+        assert.deepEqual(refreshLogs(), [
+            "Badge refresh failed (1 in a row, snapshot age 300000 ms): Error: badge endpoint down",
+            "Badge refresh failed (2 in a row, snapshot age 330000 ms): Error: badge endpoint down",
+            "Badge refresh failed (3 in a row, snapshot age 2130000 ms): Error: badge endpoint down",
+            "Badge refresh failed (4 in a row, snapshot age 2160000 ms): Error: badge endpoint down"
+        ]);
         assert.equal(logs.filter((line) => line.includes("older than")).length, 1);
-        assert.equal(logs.some((line) => line.includes("1 in a row")), true);
+
+        // a successful refresh resets both the count and the warning
+        failing = false;
+        clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        // a second outage restarts the count and warns again
+        failing = true;
+        clock.advance(BADGE_CACHE_TTL_MS + BADGE_STALE_WARNING_MS);
+        await getBadgeVersion("subscriber", "1", options);
+        await flushBackground();
+
+        assert.deepEqual(refreshLogs(), [
+            "Badge refresh failed (1 in a row, snapshot age 300000 ms): Error: badge endpoint down",
+            "Badge refresh failed (2 in a row, snapshot age 330000 ms): Error: badge endpoint down",
+            "Badge refresh failed (3 in a row, snapshot age 2130000 ms): Error: badge endpoint down",
+            "Badge refresh failed (4 in a row, snapshot age 2160000 ms): Error: badge endpoint down",
+            "Badge refresh failed (1 in a row, snapshot age 2100000 ms): Error: badge endpoint down"
+        ]);
+        assert.equal(logs.filter((line) => line.includes("older than")).length, 2);
     } finally {
         console.log = originalLog;
         resetBadgeCache();
@@ -339,9 +374,11 @@ test("a reset fences an in-flight badge load", async () => {
     assert.equal(calls.channel, 1);
 });
 
-test("cache durations stay at five minutes and 30 seconds", () => {
+test("duration constants keep their documented values", () => {
     assert.equal(BADGE_CACHE_TTL_MS, 5 * 60 * 1000);
     assert.equal(BADGE_RETRY_MIN_INTERVAL_MS, 30 * 1000);
+    assert.equal(BADGE_STALE_WARNING_MS, 30 * 60 * 1000);
+    assert.equal(BADGE_REQUEST_TIMEOUT_MS, 10 * 1000);
 });
 
 test("a global fetch failure leaves no cache and retries both scopes", async () => {
@@ -429,6 +466,34 @@ test("badge fetch wrappers request their own endpoints and unwrap the response",
         ["chat/badges", { broadcaster_id: BROADCASTER_ID }, BADGE_REQUEST_TIMEOUT_MS],
         ["chat/badges/global", undefined, BADGE_REQUEST_TIMEOUT_MS]
     ]);
+});
+
+test("the badge timeout reaches the axios transport", async () => {
+    resetBadgeCache();
+    setBadgeFetchDefaults();
+    const originalGet = axios.get;
+    const previousReady = authPipeline.broadcasterAuthReady;
+    const configs = [];
+    axios.get = async (url, config) => {
+        configs.push({ url, config });
+        return { data: { data: [] } };
+    };
+    authPipeline.broadcasterAuthReady = true;
+
+    try {
+        await getBadgeVersion("subscriber", "1", { now: () => 1000 });
+        // a non-badge request must stay unbounded
+        await apiGetRequest("users", { login: "synthetic" });
+    } finally {
+        axios.get = originalGet;
+        authPipeline.broadcasterAuthReady = previousReady;
+        resetBadgeCache();
+    }
+
+    assert.equal(configs.length, 3);
+    assert.equal(configs[0].config.timeout, BADGE_REQUEST_TIMEOUT_MS);
+    assert.equal(configs[1].config.timeout, BADGE_REQUEST_TIMEOUT_MS);
+    assert.equal("timeout" in configs[2].config, false);
 });
 
 test("a rejected wrapper request leaves no cached scope", async () => {

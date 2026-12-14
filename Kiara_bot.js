@@ -592,6 +592,7 @@ export {
 
 // Test-only seams for deterministic behavioral coverage.
 export {
+    apiGetRequest,
     getActiveDuelTimeoutCount,
     getDuelQueueLength,
     processDuelQueue,
