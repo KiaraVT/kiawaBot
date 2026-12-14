@@ -103,12 +103,32 @@ function unload() {
     delete globalThis.fetch;
 }
 
-function quoteTexts(elements) {
-    return elements.get("#quote-list").children.map((item) => item.children[0].textContent);
+function quoteItems(elements) {
+    return elements.get("#quote-list").children;
 }
 
 function attributions(elements) {
-    return elements.get("#quote-list").children.map((item) => item.children[1].textContent);
+    return quoteItems(elements).map((item) => {
+        const attribution = item.children.find((child) => child.className === "attribution");
+        return attribution ? attribution.textContent : null;
+    });
+}
+
+function quoteTexts(elements) {
+    return quoteItems(elements).map((item) =>
+        item.children
+            .filter((child) => child.className !== "attribution")
+            .map((child) => child.textContent)
+            .join("")
+    );
+}
+
+function boardNames(elements, selector) {
+    return elements.get(selector).children.map((item) => item.children[0].textContent);
+}
+
+function boardValues(elements, selector) {
+    return elements.get(selector).children.map((item) => item.children[1].textContent);
 }
 
 test("renders quotes newest first with attribution and counts", async () => {
@@ -122,14 +142,10 @@ test("renders quotes newest first with attribution and counts", async () => {
         assert.equal(elements.get("#result-count").textContent, "3 quotes");
         assert.equal(elements.get("#quote-empty").hidden, true);
         assert.equal(elements.get("#generated-at").dateTime, "2026-12-13T00:00:00.000Z");
-        assert.deepEqual(
-            elements.get("#current-list").children.map((item) => item.children[0].textContent),
-            ["1. alice", "2. bob"]
-        );
-        assert.deepEqual(
-            elements.get("#best-list").children.map((item) => item.children[0].textContent),
-            ["1. carol"]
-        );
+        assert.deepEqual(boardNames(elements, "#current-list"), ["1. alice", "2. bob"]);
+        assert.deepEqual(boardValues(elements, "#current-list"), ["4", "1"]);
+        assert.deepEqual(boardNames(elements, "#best-list"), ["1. carol"]);
+        assert.deepEqual(boardValues(elements, "#best-list"), ["12"]);
     } finally {
         unload();
     }
@@ -187,6 +203,28 @@ test("shows the empty state for an empty archive", async () => {
         assert.equal(elements.get("#quote-empty").textContent, "No quotes published yet.");
         assert.equal(elements.get("#result-count").textContent, "0 quotes");
         assert.equal(elements.get("#viewer-count").textContent, "0");
+    } finally {
+        unload();
+    }
+});
+
+test("renders a zero for non-numeric streak values", async () => {
+    try {
+        const elements = await loadApp({
+            snapshot: snapshotFixture({
+                stats: {
+                    quoteCount: 1,
+                    streaks: {
+                        trackedViewers: 1,
+                        topCurrent: [{ rank: 1, displayName: "dave", streak: "nine" }],
+                        topBest: [{ rank: 1, displayName: "dave", bestStreak: null }]
+                    }
+                }
+            })
+        });
+
+        assert.deepEqual(boardValues(elements, "#current-list"), ["0"]);
+        assert.deepEqual(boardValues(elements, "#best-list"), ["0"]);
     } finally {
         unload();
     }
