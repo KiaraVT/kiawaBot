@@ -55,7 +55,7 @@ Runs an Express 5 web service on port `8081` (configurable via `WEB_PORT`):
 - Provides container health monitoring at `/health`.
 
 ### 4. OBS Chat Overlay (`webserver/www/chatwidget.html`)
-A browser overlay client that connects to the bot WebSocket server, rendering Twitch emotes, subscriber badges, and chatter messages in real time.
+A browser overlay client that connects to the bot WebSocket server, rendering Twitch emotes, subscriber badges, and chatter messages in real time. Any number of overlays can connect at once. Each browser source holds its own connection to the shared feed.
 
 ---
 

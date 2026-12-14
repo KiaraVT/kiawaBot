@@ -604,7 +604,10 @@ export {
     BADGE_RETRY_MIN_INTERVAL_MS,
     BADGE_STALE_WARNING_MS,
     BADGE_REQUEST_TIMEOUT_MS,
-    websockets
+    websockets,
+    ensureWebSocketServer,
+    sendToAllChatWidgets,
+    sweepStaleChatWidgets
 };
 
 
@@ -1338,18 +1341,94 @@ const tesManager = new TesManager();
 const subCondition = { broadcaster_user_id: broadcasterID};
 const subCondition2 = { broadcaster_user_id: broadcasterID, user_id: broadcasterID};
 const subConditionMod = { broadcaster_user_id: broadcasterID, moderator_user_id: broadcasterID};
+const OVERLAY_WEBSOCKET_PORT = 8080;
+const OVERLAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;
+let overlayHeartbeatTimer = null;
+
+/**
+ * Drops an overlay client from the broadcast registry.
+ * @param {import("ws").WebSocket} connection
+ */
+function removeChatWidget(connection) {
+    const index = websockets.indexOf(connection);
+    if (index !== -1) {
+        websockets.splice(index, 1);
+    }
+}
+
+/**
+ * Tracks a newly connected overlay client and prunes it once it goes away.
+ * Every browser source stays subscribed until its own socket closes, so any number of overlays can share the feed.
+ * @param {import("ws").WebSocket} connection
+ */
+function addChatWidget(connection) {
+    connection.isAlive = true;
+    websockets.push(connection);
+    console.info(`[WebSocket] Client connected (${websockets.length} connected)`);
+
+    connection.on('pong', () => {
+        connection.isAlive = true;
+    });
+    connection.on('error', (error) => {
+        // Without a listener, an error event on one socket would be unhandled and could take the bot down.
+        console.warn('[WebSocket] Client error:', error.message);
+        removeChatWidget(connection);
+    });
+    connection.on('close', () => {
+        removeChatWidget(connection);
+        console.info(`[WebSocket] Client disconnected (${websockets.length} connected)`);
+    });
+}
+
+/**
+ * Terminates overlay clients that stopped answering heartbeat pings.
+ * A suspended OBS source or browser keeps its socket OPEN while dropping every event, so the sweep keeps only live clients.
+ */
+function sweepStaleChatWidgets() {
+    for (const connection of [...websockets]) {
+        if (!connection?.isAlive) {
+            connection?.terminate?.();
+            continue;
+        }
+        connection.isAlive = false;
+        try {
+            connection.ping();
+        }
+        catch (error) {
+            console.warn('[WebSocket] Heartbeat ping failed:', error.message);
+            removeChatWidget(connection);
+        }
+    }
+}
+
 // setup websocket server for chat widget
-function ensureWebSocketServer() {
+/**
+ * Starts the overlay WebSocket server once and returns the running server.
+ * @param {{port?: number, heartbeatIntervalMs?: number}} [options]
+ * @returns {import("ws").WebSocketServer}
+ */
+function ensureWebSocketServer(options = {}) {
     if (!socket) {
-        socket = new WebSocketServer({ port: 8080 });
-        socket.on('connection', ws => {
-            websockets.push(ws);
-            console.info('[WebSocket] Client connected');
-            ws.on('close', () => {
-                console.info('[WebSocket] Client disconnected');
-            });
+        const port = options.port ?? OVERLAY_WEBSOCKET_PORT;
+        const heartbeatIntervalMs = options.heartbeatIntervalMs ?? OVERLAY_HEARTBEAT_INTERVAL_MS;
+        socket = new WebSocketServer({ port });
+        socket.on('connection', addChatWidget);
+        socket.on('listening', () => {
+            console.info(`[WebSocket] WebSocket server started on port ${socket.address().port}`);
         });
-        console.info('[WebSocket] WebSocket server started on port 8080');
+        socket.on('error', (error) => {
+            console.error('[WebSocket] Server error:', error.message);
+        });
+        socket.on('close', () => {
+            if (overlayHeartbeatTimer) {
+                clearInterval(overlayHeartbeatTimer);
+                overlayHeartbeatTimer = null;
+            }
+        });
+        if (heartbeatIntervalMs > 0) {
+            overlayHeartbeatTimer = setInterval(sweepStaleChatWidgets, heartbeatIntervalMs);
+            overlayHeartbeatTimer.unref?.();
+        }
     }
     return socket;
 }
@@ -1369,7 +1448,7 @@ function sendToAllChatWidgets(data) {
         console.error("Failed to serialize chat widget data!", error);
         return;
     }
-    for (const connection of websockets) {
+    for (const connection of [...websockets]) {
         try {
             if (connection?.readyState === WebSocket.OPEN) {
                 connection.send(serialized);
