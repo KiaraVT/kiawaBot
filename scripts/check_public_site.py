@@ -4,7 +4,8 @@
 The site is published on GitHub Pages. Everything in ``site/`` is public, so
 this check enforces that the artifact holds only reviewed files and that the
 snapshot holds only reviewed fields. A new private field fails the check until
-it is added to an allowlist here.
+it is added to the field sets in ``scripts/public_site_schema.json``, which this
+module and the exporter both read.
 """
 
 from __future__ import annotations
