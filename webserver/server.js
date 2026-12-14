@@ -3,9 +3,10 @@ import jsonfile from "jsonfile"
 import path from "path"
 import fs from "fs"
 import { getUtcNowIsoString } from "../timeUtils.js"
+import { DEFAULT_WEB_PORT } from "./ports.js"
 
 const app = express();
-const port = process.env.WEB_PORT || 8081;
+const port = process.env.WEB_PORT || DEFAULT_WEB_PORT;
 
 // Data file paths - look in parent directory's data folder
 function getQuotePath() {

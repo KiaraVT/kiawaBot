@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import crypto from "node:crypto";
+import { EventEmitter, once } from "node:events";
 import net from "node:net";
 import test from "node:test";
 import { WebSocket } from "ws";
 
 import {
     ensureWebSocketServer,
+    rejectChatWidget,
     sendToAllChatWidgets,
     sweepStaleChatWidgets,
     websockets
@@ -60,12 +62,20 @@ async function connectClient(handshake = {}) {
  * @param {string} origin
  */
 async function expectRejectedOrigin(origin) {
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
     const client = new WebSocket(`ws://127.0.0.1:${overlayPort}`, { origin });
     try {
         await assert.rejects(once(client, "open"), /Unexpected server response: 403/);
     } finally {
+        console.warn = originalWarn;
         client.terminate();
     }
+    assert.ok(
+        warnings.some((warning) => warning.includes(origin)),
+        "the refused origin is logged for the operator"
+    );
 }
 
 /**
@@ -128,6 +138,31 @@ function collectMessages(client) {
     const messages = [];
     client.on("message", (raw) => messages.push(JSON.parse(raw.toString())));
     return messages;
+}
+
+/**
+ * Opens a raw TCP upgrade, then sends one text frame without the client mask bit.
+ * @returns {Promise<{socket: net.Socket, closed: Promise<unknown[]>}>}
+ */
+async function rawUpgradeWithUnmaskedFrame() {
+    const socket = net.connect(overlayPort, "127.0.0.1");
+    socket.on("error", () => {});
+    await once(socket, "connect");
+    socket.write([
+        "GET / HTTP/1.1",
+        `Host: 127.0.0.1:${overlayPort}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}`,
+        "Sec-WebSocket-Version: 13",
+        "",
+        ""
+    ].join("\r\n"));
+    await once(socket, "data");
+    const closed = once(socket, "close");
+    // RFC 6455 requires client frames to be masked; 0x81 0x02 then "hi" leaves the mask bit clear.
+    socket.write(Buffer.from([0x81, 0x02, 0x68, 0x69]));
+    return { socket, closed };
 }
 
 /**
@@ -269,22 +304,28 @@ test("the heartbeat sweep terminates clients that stop answering pings", async (
     }
 });
 
-test("the default allowlist accepts the dashboard origin and local file sources", async () => {
+test("the default allowlist accepts the dashboard origin, local file sources, and clients with no Origin", async () => {
     await resetRegistry();
     const loopbackClient = await connectClient({ origin: LOOPBACK_ORIGIN });
     const fileClient = await connectClient({ origin: "null" });
+    // A script or non-browser client sends no Origin header at all.
+    const headerlessClient = await connectClient();
+    await waitForClientCount(3);
 
     try {
         const loopbackMessages = collectMessages(loopbackClient);
+        const headerlessMessages = collectMessages(headerlessClient);
         sendToAllChatWidgets({ kiawaAction: "Message", message: "allowlisted" });
         await waitFor(
-            () => loopbackMessages.length === 1,
-            "the allowlisted origin to receive the broadcast"
+            () => loopbackMessages.length === 1 && headerlessMessages.length === 1,
+            "the allowlisted origins to receive the broadcast"
         );
         assert.equal(loopbackMessages[0].message, "allowlisted");
+        assert.equal(headerlessMessages[0].message, "allowlisted");
     } finally {
         await closeClient(loopbackClient);
         await closeClient(fileClient);
+        await closeClient(headerlessClient);
     }
 });
 
@@ -312,6 +353,50 @@ test("the origin allowlist environment override replaces the defaults", async ()
         }
 
         await expectRejectedOrigin(LOOPBACK_ORIGIN);
+    } finally {
+        if (previousOrigins === undefined) {
+            delete process.env.OVERLAY_ALLOWED_ORIGINS;
+        } else {
+            process.env.OVERLAY_ALLOWED_ORIGINS = previousOrigins;
+        }
+        await restartServer();
+    }
+});
+
+test("an empty allowlist environment variable rejects every browser origin", async () => {
+    const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
+    process.env.OVERLAY_ALLOWED_ORIGINS = "";
+    await restartServer();
+
+    try {
+        await expectRejectedOrigin(LOOPBACK_ORIGIN);
+    } finally {
+        if (previousOrigins === undefined) {
+            delete process.env.OVERLAY_ALLOWED_ORIGINS;
+        } else {
+            process.env.OVERLAY_ALLOWED_ORIGINS = previousOrigins;
+        }
+        await restartServer();
+    }
+});
+
+test("allowlist entries are trimmed and ignore a trailing slash", async () => {
+    const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
+    process.env.OVERLAY_ALLOWED_ORIGINS = ` ${OVERRIDE_ORIGIN}/ , http://127.0.0.1:8081`;
+    await restartServer();
+
+    try {
+        const client = await connectClient({ origin: OVERRIDE_ORIGIN });
+        try {
+            const messages = collectMessages(client);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "normalized" });
+            await waitFor(
+                () => messages.length === 1,
+                "the normalized origin to receive the broadcast"
+            );
+        } finally {
+            await closeClient(client);
+        }
     } finally {
         if (previousOrigins === undefined) {
             delete process.env.OVERLAY_ALLOWED_ORIGINS;
@@ -358,6 +443,73 @@ test("connections beyond the client cap are rejected without disturbing the rest
     }
 });
 
+test("a refused client sending an invalid frame does not crash the server", async () => {
+    await restartServer({ maxClients: 2 });
+
+    try {
+        const firstClient = await connectClient();
+        const secondClient = await connectClient();
+        await waitForClientCount(2);
+
+        const { closed } = await rawUpgradeWithUnmaskedFrame();
+        await closed;
+        assert.equal(websockets.length, 2, "a refused client never joins the registry");
+
+        await closeClient(secondClient);
+        await waitForClientCount(1);
+
+        const laterClient = await connectClient();
+        try {
+            const laterMessages = collectMessages(laterClient);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "server survived" });
+            await waitFor(
+                () => laterMessages.length === 1,
+                "the server to keep broadcasting after the invalid frame"
+            );
+            assert.equal(laterMessages[0].message, "server survived");
+            assert.equal(firstClient.readyState, WebSocket.OPEN);
+        } finally {
+            await closeClient(laterClient);
+            await closeClient(firstClient);
+        }
+    } finally {
+        await restartServer();
+    }
+});
+
+test("a refused client that ignores the close handshake is terminated", async () => {
+    const refused = new EventEmitter();
+    refused.readyState = WebSocket.OPEN;
+    refused.close = () => {};
+    let terminated = false;
+    refused.terminate = () => {
+        terminated = true;
+    };
+
+    rejectChatWidget(refused, 0);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(terminated, true, "a stalled rejection is terminated");
+});
+
+test("a refused client that completes the close handshake is left alone", async () => {
+    const refused = new EventEmitter();
+    refused.readyState = WebSocket.OPEN;
+    refused.close = () => {
+        refused.readyState = WebSocket.CLOSED;
+        refused.emit("close");
+    };
+    let terminated = false;
+    refused.terminate = () => {
+        terminated = true;
+    };
+
+    rejectChatWidget(refused, 1000);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    assert.equal(terminated, false, "a prompt rejection is not terminated");
+});
+
 test("an oversized client frame closes the connection", async () => {
     await resetRegistry();
     const client = await connectClient();
@@ -371,6 +523,7 @@ test("an oversized client frame closes the connection", async () => {
         client.send("x".repeat(OVERSIZED_FRAME_BYTES));
         await waitFor(() => closeCode !== null, "the oversized frame to close the connection");
         assert.equal(closeCode, 1009, "the frame cap closes with message-too-big");
+        await waitForClientCount(0);
     } finally {
         await closeClient(client);
     }

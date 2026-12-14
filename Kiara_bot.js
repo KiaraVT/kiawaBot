@@ -5,6 +5,7 @@ import os from 'os';
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "url";
 import jsonfile from "jsonfile";
+import { DEFAULT_WEB_PORT } from './webserver/ports.js';
 const quote_Path = './data/quotes.json';
 const streak_Path = './data/streaks.json';
 const command_Path = './data/command_List.json';
@@ -49,6 +50,7 @@ import {
 import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
 import { WebSocketServer } from "ws";
 import express from "express"
+import http from "node:http";
 import { formatAxiosError, redactSensitiveUrl, redactSensitiveData } from "./errorUtils.js";
 import {
     createSequentialLock,
@@ -607,7 +609,8 @@ export {
     websockets,
     ensureWebSocketServer,
     sendToAllChatWidgets,
-    sweepStaleChatWidgets
+    sweepStaleChatWidgets,
+    rejectChatWidget
 };
 
 
@@ -1348,18 +1351,30 @@ const OVERLAY_MAX_CLIENTS = 64;
 const OVERLAY_MAX_PAYLOAD_BYTES = 4 * 1024;
 const OVERLAY_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const OVERLAY_CLOSE_TRY_AGAIN_LATER = 1013;
+const OVERLAY_REJECT_CLOSE_TIMEOUT_MS = 5000;
 const OVERLAY_ORIGINS_ENV = 'OVERLAY_ALLOWED_ORIGINS';
-const OVERLAY_WEB_PORT = 8081;
-const LOOPBACK_ORIGIN_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+// Bind failures a supervisor restart can still fix.
+const OVERLAY_FATAL_SERVER_ERROR_CODES = Object.freeze(['EADDRINUSE', 'EACCES']);
+// Bare hosts. The IPv6 literal is bracketed when an origin is built.
+const LOOPBACK_ORIGIN_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '::1']);
 let overlayHeartbeatTimer = null;
-let overlayMaxBufferedBytes = OVERLAY_MAX_BUFFERED_BYTES;
 
 /**
- * Builds the origin allowlist for the overlay port and the configured dashboard port.
+ * Brackets an IPv6 host for use inside an origin.
+ * @param {string} host
+ * @returns {string}
+ */
+function formatOriginHost(host) {
+    return host.includes(':') ? `[${host}]` : host;
+}
+
+/**
+ * Builds the default origin allowlist for the dashboard port.
+ * The literal "null" covers local file sources, and the same value is also sent by sandboxed iframes and data URLs.
  * @returns {string[]}
  */
 function getDefaultOverlayOrigins() {
-    const ports = new Set([OVERLAY_WEB_PORT]);
+    const ports = new Set([DEFAULT_WEB_PORT]);
     const configuredPort = Number.parseInt(process.env.WEB_PORT ?? '', 10);
     if (Number.isInteger(configuredPort) && configuredPort > 0) {
         ports.add(configuredPort);
@@ -1367,23 +1382,32 @@ function getDefaultOverlayOrigins() {
     const origins = new Set(['null']);
     for (const port of ports) {
         for (const host of LOOPBACK_ORIGIN_HOSTS) {
-            origins.add(`http://${host}:${port}`);
+            origins.add(`http://${formatOriginHost(host)}:${port}`);
         }
     }
     return [...origins];
 }
 
 /**
+ * Normalizes one allowlist entry or incoming origin for comparison.
+ * @param {string} value
+ * @returns {string}
+ */
+function normalizeOrigin(value) {
+    return value.trim().toLowerCase().replace(/\/$/, '');
+}
+
+/**
  * Reads a comma separated origin allowlist from the environment.
+ * An unset variable returns null. A set but empty variable returns an empty list and rejects every origin.
  * @returns {string[] | null}
  */
 function readOverlayOriginsFromEnv() {
     const raw = process.env[OVERLAY_ORIGINS_ENV];
-    if (!raw) {
+    if (raw === undefined) {
         return null;
     }
-    const entries = raw.split(',').map((entry) => entry.trim().toLowerCase()).filter(Boolean);
-    return entries.length > 0 ? entries : null;
+    return raw.split(',').map((entry) => normalizeOrigin(entry)).filter(Boolean);
 }
 
 /**
@@ -1393,14 +1417,14 @@ function readOverlayOriginsFromEnv() {
  */
 function resolveAllowedOrigins(options) {
     if (Array.isArray(options.allowedOrigins)) {
-        return options.allowedOrigins.map((origin) => origin.toLowerCase());
+        return options.allowedOrigins.map((origin) => normalizeOrigin(origin));
     }
     return readOverlayOriginsFromEnv() ?? getDefaultOverlayOrigins();
 }
 
 /**
  * Checks an upgrade Origin against the allowlist.
- * Browser sources loaded from a local file send the literal origin "null". Non-browser clients send none.
+ * A client that sends no Origin passes, so the allowlist constrains browser pages only. That gap is documented.
  * @param {string | undefined} origin
  * @param {string[]} allowedOrigins
  * @returns {boolean}
@@ -1412,7 +1436,26 @@ function isOriginAllowed(origin, allowedOrigins) {
     if (allowedOrigins.includes('*')) {
         return true;
     }
-    return allowedOrigins.includes(origin.toLowerCase());
+    return allowedOrigins.includes(normalizeOrigin(origin));
+}
+
+/**
+ * Answers a refused upgrade with an explicit 403 before the WebSocket handshake completes.
+ * @param {import("node:net").Socket} tcpSocket
+ * @param {string} message
+ */
+function rejectUpgrade(tcpSocket, message) {
+    tcpSocket.on('error', (error) => {
+        console.debug('[WebSocket] Rejected upgrade socket error:', error.message);
+    });
+    tcpSocket.end([
+        'HTTP/1.1 403 Forbidden',
+        'Content-Type: text/plain; charset=utf-8',
+        `Content-Length: ${Buffer.byteLength(message)}`,
+        'Connection: close',
+        '',
+        message
+    ].join('\r\n'));
 }
 
 /**
@@ -1427,18 +1470,10 @@ function removeChatWidget(connection) {
 }
 
 /**
- * Tracks a newly connected overlay client and prunes it once it goes away.
- * Every browser source stays subscribed until its own socket closes, so any number of overlays can share the feed.
+ * Attaches the per-socket error handling every overlay connection needs, accepted or refused.
  * @param {import("ws").WebSocket} connection
  */
-function addChatWidget(connection) {
-    connection.isAlive = true;
-    websockets.push(connection);
-    console.info(`[WebSocket] Client connected (${websockets.length} connected)`);
-
-    connection.on('pong', () => {
-        connection.isAlive = true;
-    });
+function trackChatWidgetError(connection) {
     connection.on('error', (error) => {
         // Without a listener, an error event on one socket would be unhandled and could take the bot down.
         console.warn('[WebSocket] Client error:', error.message);
@@ -1446,24 +1481,60 @@ function addChatWidget(connection) {
         // Removal stops the heartbeat, so terminate here instead of trusting a follow-up close event.
         connection.terminate();
     });
+}
+
+/**
+ * Tracks a newly connected overlay client and prunes it once it goes away.
+ * Every browser source stays subscribed until its own socket closes, so any number of overlays can share the feed.
+ * @param {import("ws").WebSocket} connection
+ * @param {number} maxBufferedBytes
+ */
+function addChatWidget(connection, maxBufferedBytes) {
+    connection.isAlive = true;
+    connection.maxBufferedBytes = maxBufferedBytes;
+    websockets.push(connection);
+    console.debug(`[WebSocket] Client connected (${websockets.length} connected)`);
+
+    connection.on('pong', () => {
+        connection.isAlive = true;
+    });
     connection.on('close', () => {
         removeChatWidget(connection);
-        console.info(`[WebSocket] Client disconnected (${websockets.length} connected)`);
+        console.debug(`[WebSocket] Client disconnected (${websockets.length} connected)`);
     });
+}
+
+/**
+ * Refuses an overlay client above the cap and terminates it if the close handshake stalls.
+ * A refused socket stays outside the registry, so it cannot rely on the heartbeat to go away.
+ * @param {import("ws").WebSocket} connection
+ * @param {number} closeTimeoutMs
+ */
+function rejectChatWidget(connection, closeTimeoutMs) {
+    const closeTimer = setTimeout(() => {
+        if (connection.readyState !== WebSocket.CLOSED) {
+            connection.terminate();
+        }
+    }, closeTimeoutMs);
+    closeTimer.unref?.();
+    connection.once('close', () => clearTimeout(closeTimer));
+    connection.close(OVERLAY_CLOSE_TRY_AGAIN_LATER, 'Overlay connection limit reached');
 }
 
 /**
  * Rejects connections above the client cap instead of growing the broadcast registry without bound.
  * @param {import("ws").WebSocket} connection
  * @param {number} maxClients
+ * @param {number} rejectCloseTimeoutMs
+ * @param {number} maxBufferedBytes
  */
-function handleOverlayConnection(connection, maxClients) {
+function handleOverlayConnection(connection, maxClients, rejectCloseTimeoutMs, maxBufferedBytes) {
     if (websockets.length >= maxClients) {
         console.warn(`[WebSocket] Connection limit reached (${maxClients}), rejecting client`);
-        connection.close(OVERLAY_CLOSE_TRY_AGAIN_LATER, 'Overlay connection limit reached');
+        rejectChatWidget(connection, rejectCloseTimeoutMs);
         return;
     }
-    addChatWidget(connection);
+    addChatWidget(connection, maxBufferedBytes);
 }
 
 /**
@@ -1473,6 +1544,8 @@ function handleOverlayConnection(connection, maxClients) {
 function sweepStaleChatWidgets() {
     for (const connection of [...websockets]) {
         if (!connection?.isAlive) {
+            removeChatWidget(connection);
+            console.warn(`[WebSocket] Client missed a heartbeat (${websockets.length} connected)`);
             connection?.terminate?.();
             continue;
         }
@@ -1483,14 +1556,16 @@ function sweepStaleChatWidgets() {
         catch (error) {
             console.warn('[WebSocket] Heartbeat ping failed:', error.message);
             removeChatWidget(connection);
+            connection.terminate();
         }
     }
 }
 
 // setup websocket server for chat widget
 /**
- * Starts the overlay WebSocket server once and returns the running server.
+ * Starts the overlay WebSocket server once and returns the running HTTP server.
  * A later call after the server closed recreates the server and its heartbeat.
+ * Options apply only when this call creates the server. A call on a running server returns it unchanged.
  * @param {{
  *     port?: number,
  *     heartbeatIntervalMs?: number,
@@ -1498,9 +1573,10 @@ function sweepStaleChatWidgets() {
  *     maxClients?: number,
  *     maxPayload?: number,
  *     maxBufferedBytes?: number,
+ *     rejectCloseTimeoutMs?: number,
  *     exitOnServerError?: boolean
  * }} [options]
- * @returns {import("ws").WebSocketServer}
+ * @returns {import("node:http").Server}
  */
 function ensureWebSocketServer(options = {}) {
     if (!socket) {
@@ -1509,25 +1585,47 @@ function ensureWebSocketServer(options = {}) {
         const allowedOrigins = resolveAllowedOrigins(options);
         const maxClients = options.maxClients ?? OVERLAY_MAX_CLIENTS;
         const maxPayload = options.maxPayload ?? OVERLAY_MAX_PAYLOAD_BYTES;
+        const maxBufferedBytes = options.maxBufferedBytes ?? OVERLAY_MAX_BUFFERED_BYTES;
+        const rejectCloseTimeoutMs = options.rejectCloseTimeoutMs ?? OVERLAY_REJECT_CLOSE_TIMEOUT_MS;
         const exitOnServerError = options.exitOnServerError ?? isMainModule;
-        overlayMaxBufferedBytes = options.maxBufferedBytes ?? OVERLAY_MAX_BUFFERED_BYTES;
 
-        const runningServer = new WebSocketServer({
-            port,
-            maxPayload,
-            verifyClient: (info, done) => {
-                done(isOriginAllowed(info.origin, allowedOrigins), 403, 'Origin not allowed');
-            }
+        if (allowedOrigins.includes('*')) {
+            console.warn('[WebSocket] Overlay origin allowlist accepts every origin (*)');
+        }
+        console.info(`[WebSocket] Overlay origin allowlist: ${allowedOrigins.join(', ') || '(none)'}`);
+
+        const runningWebSocketServer = new WebSocketServer({ noServer: true, maxPayload });
+        runningWebSocketServer.on('connection', (connection) => {
+            // Attach before the cap check so a refused socket that then errors cannot raise an unhandled error event.
+            trackChatWidgetError(connection);
+            handleOverlayConnection(connection, maxClients, rejectCloseTimeoutMs, maxBufferedBytes);
         });
+
+        const runningServer = http.createServer((_request, response) => {
+            response.writeHead(426, { 'Content-Type': 'text/plain; charset=utf-8' });
+            response.end('This endpoint only accepts WebSocket upgrades.');
+        });
+        runningServer.on('upgrade', (request, tcpSocket, head) => {
+            const origin = request.headers.origin;
+            if (!isOriginAllowed(origin, allowedOrigins)) {
+                // The browser only shows a blank widget, so name the origin an operator must allowlist.
+                console.warn(`[WebSocket] Rejected upgrade from origin ${origin}`);
+                rejectUpgrade(tcpSocket, 'Origin not allowed');
+                return;
+            }
+            runningWebSocketServer.handleUpgrade(request, tcpSocket, head, (connection) => {
+                runningWebSocketServer.emit('connection', connection);
+            });
+        });
+
         socket = runningServer;
-        runningServer.on('connection', (connection) => handleOverlayConnection(connection, maxClients));
         runningServer.on('listening', () => {
             console.info(`[WebSocket] WebSocket server started on port ${runningServer.address().port}`);
         });
         runningServer.on('error', (error) => {
-            // A bind failure would otherwise leave a healthy bot with a blank overlay and no supervisor restart.
+            // Only a bind failure needs a supervisor restart. Other errors stay recoverable.
             console.error(`[WebSocket] Server error on port ${port}:`, error.message);
-            if (exitOnServerError) {
+            if (exitOnServerError && OVERLAY_FATAL_SERVER_ERROR_CODES.includes(error.code)) {
                 process.exit(1);
             }
         });
@@ -1539,11 +1637,14 @@ function ensureWebSocketServer(options = {}) {
             if (socket === runningServer) {
                 socket = null;
             }
+            // No clients are terminated here; the WebSocket server emits close once the last one goes.
+            runningWebSocketServer.close();
         });
         if (heartbeatIntervalMs > 0) {
             overlayHeartbeatTimer = setInterval(sweepStaleChatWidgets, heartbeatIntervalMs);
             overlayHeartbeatTimer.unref?.();
         }
+        runningServer.listen(port);
     }
     return socket;
 }
@@ -1567,7 +1668,8 @@ function sendToAllChatWidgets(data) {
         if (connection?.readyState !== WebSocket.OPEN) {
             continue;
         }
-        if (connection.bufferedAmount > overlayMaxBufferedBytes) {
+        const maxBufferedBytes = connection.maxBufferedBytes ?? OVERLAY_MAX_BUFFERED_BYTES;
+        if (connection.bufferedAmount > maxBufferedBytes) {
             // Pongs bypass the send buffer, so the heartbeat never prunes a client that stays connected but stops draining.
             console.warn(`[WebSocket] Client buffered ${connection.bufferedAmount} bytes, disconnecting`);
             connection.terminate();
@@ -1577,7 +1679,7 @@ function sendToAllChatWidgets(data) {
             connection.send(serialized);
         }
         catch (error) {
-            console.error("Sending to chat widget failed!", serialized, error);
+            console.error(`Sending to chat widget failed (${websockets.length} clients)!`, error);
         }
     }
 }
