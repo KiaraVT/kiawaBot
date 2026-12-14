@@ -97,6 +97,7 @@
             /* A message on its way out collapses back from wherever it currently is. */
             .chat-message.chat-message-exiting {
                 grid-template-rows: minmax(0, 0fr);
+                transition-duration: var(--animation-exit-speed);
             }
 
             .chat-message-inner {
@@ -176,6 +177,7 @@
                 .chat-message.chat-message-exiting {
                     grid-template-rows: unset;
                     max-width: 0;
+                    transition-duration: var(--animation-exit-speed);
                 }
 
                 .chat-message.chat-message-visible .chat-message-inner {
@@ -358,28 +360,46 @@
 
         const MAX_CHAT_MESSAGES = 30;
         const MESSAGE_EXIT_FALLBACK_MARGIN_MS = 100;
-        const DEFAULT_MESSAGE_ANIMATION_MS = 300;
+        const DEFAULT_MESSAGE_EXIT_DURATION_MS = 200;
 
         /**
-         * Reads a resolved time custom property, in milliseconds.
-         * @param {HTMLElement} element
-         * @param {string} propertyName
-         * @param {number} fallbackMs
-         * @returns {number}
+         * Parses one CSS time token, in milliseconds.
+         * @param {string} rawValue
+         * @returns {number | undefined}
          */
-        function readAnimationDurationMs(element, propertyName, fallbackMs) {
-            const rawValue = getComputedStyle(element).getPropertyValue(propertyName).trim();
-            const value = Number.parseFloat(rawValue);
+        function parseTimeMs(rawValue) {
+            const trimmedValue = rawValue.trim();
+            const value = Number.parseFloat(trimmedValue);
             if (!Number.isFinite(value) || value < 0) {
-                return fallbackMs;
+                return undefined;
             }
-            if (rawValue.endsWith("ms")) {
+            if (trimmedValue.endsWith("ms")) {
                 return value;
             }
-            if (rawValue.endsWith("s")) {
+            if (trimmedValue.endsWith("s")) {
                 return value * 1000;
             }
-            return fallbackMs;
+            return undefined;
+        }
+
+        /**
+         * Resolves how long the exit collapse actually runs, in milliseconds.
+         * Computed transition durations carry the resolved value, so calc() and other
+         * computed overrides keep working where the raw custom property token would not.
+         * @param {HTMLElement} message
+         * @returns {number}
+         */
+        function readExitDurationMs(message) {
+            const computedStyle = getComputedStyle(message);
+            const transitionDurations = computedStyle.transitionDuration
+                .split(",")
+                .map(parseTimeMs)
+                .filter((durationMs) => durationMs !== undefined);
+            if (transitionDurations.length > 0) {
+                return Math.max(...transitionDurations);
+            }
+            return parseTimeMs(computedStyle.getPropertyValue("--animation-exit-speed"))
+                ?? DEFAULT_MESSAGE_EXIT_DURATION_MS;
         }
 
         /**
@@ -404,19 +424,16 @@
             };
 
             message.addEventListener("transitionend", onTransitionEnd);
+            // The exit class has to land first: it is what swaps the collapse to the exit speed.
+            message.classList.add("chat-message-exiting");
+
             // The transition only covers grid-template-rows vertically and max-width horizontally,
             // so the fallback keeps a hidden tab or a dropped frame from leaving a ghost message.
-            const exitDurationMs = readAnimationDurationMs(
-                message,
-                "--animation-exit-speed",
-                DEFAULT_MESSAGE_ANIMATION_MS
-            );
+            const exitDurationMs = readExitDurationMs(message);
             const fallbackDelayMs = exitDurationMs === 0
                 ? 0
                 : exitDurationMs + MESSAGE_EXIT_FALLBACK_MARGIN_MS;
             const fallbackTimer = setTimeout(finishRemoval, fallbackDelayMs);
-
-            message.classList.add("chat-message-exiting");
         }
 
         /**
@@ -555,7 +572,7 @@
 
           // Reading a layout value forces the collapsed start frame to be computed before the class
           // flips, so the entry animation starts from it without waiting on a timer.
-          newMessage.offsetHeight;
+          void newMessage.offsetHeight;
           newMessage.classList.add("chat-message-visible");
 
           // Trim down to the cap, leaving messages that are already animating out to finish.

@@ -1186,22 +1186,95 @@ test("the overlay stylesheet ships the motion contract", async () => {
     assert.ok(template.includes("--animation-distance"), "the travel distance is a property");
     assert.ok(template.includes("--animation-exit-speed"), "the exit speed is a property");
     assert.ok(
-        template.includes("offsetHeight"),
+        template.includes("transition-duration: var(--animation-exit-speed)"),
+        "the collapse runs at the exit speed, not the entry speed"
+    );
+    assert.ok(
+        template.includes("void newMessage.offsetHeight"),
         "the entry start frame is forced instead of timed"
     );
     assert.ok(
         !template.includes("setTimeout(() => newMessage"),
         "no timer gates the entry class"
     );
+});
 
-    const reducedMotion = template.indexOf("@media (prefers-reduced-motion: reduce)");
-    assert.notEqual(reducedMotion, -1, "a reduced motion query exists");
-    const reducedMotionBlock = template.slice(reducedMotion, reducedMotion + 200);
-    assert.ok(
-        reducedMotionBlock.includes("--animation-speed: 0ms")
-            && reducedMotionBlock.includes("--animation-exit-speed: 0ms"),
-        "reduced motion zeroes both durations"
-    );
+test("a calc() exit duration still drives removal", async () => {
+    // Longer than the 200 ms default plus its margin, shorter than the wait timeout.
+    const page = await openOverlayPage({ exitSpeed: "calc(900ms)" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        // A duration sourced from the default constant would already be gone here.
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        assert.ok(message.isConnected, "the resolved calc() duration is honored");
+        await waitFor(() => !message.isConnected, "the calc() duration to finish");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+/**
+ * Finds the top-level media rule whose condition contains the given fragment.
+ * @param {Document} document
+ * @param {string} conditionFragment
+ * @returns {CSSMediaRule | undefined}
+ */
+function findMediaRule(document, conditionFragment) {
+    for (const sheet of document.styleSheets) {
+        for (const rule of sheet.cssRules) {
+            if (rule.conditionText?.includes(conditionFragment)) {
+                return rule;
+            }
+        }
+    }
+    return undefined;
+}
+
+test("the reduced motion rule targets the duration container and stops the motion", async () => {
+    const page = await openOverlayPage({ speed: "5000ms", exitSpeed: "5000ms" });
+    try {
+        const mediaRule = findMediaRule(page.document, "prefers-reduced-motion");
+        assert.ok(mediaRule, "a reduced motion query exists");
+        assert.equal(mediaRule.cssRules.length, 1, "the query carries exactly one rule");
+        const reducedMotionRule = mediaRule.cssRules[0];
+        assert.equal(
+            reducedMotionRule.selectorText,
+            "#chat-messages",
+            "the query targets the element that declares both durations"
+        );
+        for (const property of ["--animation-speed", "--animation-exit-speed"]) {
+            assert.equal(
+                reducedMotionRule.style.getPropertyValue(property).trim(),
+                "0ms",
+                `${property} is zeroed`
+            );
+        }
+
+        // Apply the rule's own declarations, then delete. The resolved duration must drop to
+        // zero instead of the 5000 ms baseline.
+        for (const property of ["--animation-speed", "--animation-exit-speed"]) {
+            page.chatMessages.style.setProperty(
+                property,
+                reducedMotionRule.style.getPropertyValue(property)
+            );
+        }
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const startedAt = Date.now();
+        page.dom.window.handleMessageDelete({ message_id: messageID });
+
+        await waitFor(() => !message.isConnected, "the message to be removed without motion");
+        assert.ok(
+            Date.now() - startedAt < 150,
+            "the resolved exit duration is zero, not the baseline"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
 });
 
 test("a directly opened overlay page falls back to loopback and the default port", async () => {
