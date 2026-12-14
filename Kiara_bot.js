@@ -1389,12 +1389,23 @@ function getDefaultOverlayOrigins() {
 }
 
 /**
- * Normalizes one allowlist entry or incoming origin for comparison.
+ * Canonicalizes one allowlist entry or incoming origin for comparison.
+ * Lowercases, drops a trailing slash, drops a trailing host dot, and lets URL normalize a default port.
+ * Unparseable text is kept as-is so a typo still shows up in the startup log instead of vanishing.
  * @param {string} value
  * @returns {string}
  */
 function normalizeOrigin(value) {
-    return value.trim().toLowerCase().replace(/\/$/, '');
+    const trimmed = value.trim().toLowerCase().replace(/\/$/, '');
+    if (trimmed === 'null' || trimmed === '*') {
+        return trimmed;
+    }
+    try {
+        return new URL(trimmed).origin.replace(/\.(?=:\d+$|$)/, '');
+    }
+    catch {
+        return trimmed;
+    }
 }
 
 /**
@@ -1540,10 +1551,11 @@ function handleOverlayConnection(connection, maxClients, rejectCloseTimeoutMs, m
 /**
  * Terminates overlay clients that stopped answering heartbeat pings.
  * A suspended OBS source or browser keeps its socket OPEN while dropping every event, so the sweep keeps only live clients.
+ * The first sweep after a missed ping only marks the client, so a single late pong does not drop a healthy overlay.
  */
 function sweepStaleChatWidgets() {
     for (const connection of [...websockets]) {
-        if (!connection?.isAlive) {
+        if (connection?.isAlive === false) {
             removeChatWidget(connection);
             console.warn(`[WebSocket] Client missed a heartbeat (${websockets.length} connected)`);
             connection?.terminate?.();

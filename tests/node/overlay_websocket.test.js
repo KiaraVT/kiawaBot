@@ -266,26 +266,34 @@ test("a client socket error drops only that client", async () => {
     }
 });
 
-test("the heartbeat sweep terminates clients that stop answering pings", async () => {
+test("the heartbeat sweep drops a client only after two missed pings", async () => {
     await resetRegistry();
-    const baseCount = websockets.length;
     const responsiveClient = await connectClient();
     const stalledClient = await connectClient();
-    await waitForClientCount(baseCount + 2);
+    await waitForClientCount(2);
 
     const responsiveServerSocket = websockets[websockets.length - 2];
     const stalledServerSocket = websockets[websockets.length - 1];
 
     try {
         const responsiveMessages = collectMessages(responsiveClient);
-
+        // The stalled client stops answering pings; the live one keeps the real pong handler.
         stalledServerSocket.removeAllListeners("pong");
-        stalledServerSocket.isAlive = false;
-        sweepStaleChatWidgets();
 
+        sweepStaleChatWidgets();
+        assert.ok(
+            websockets.includes(stalledServerSocket),
+            "one unanswered ping does not drop the client"
+        );
+        await waitFor(
+            () => responsiveServerSocket.isAlive === true,
+            "the live client to answer the first ping"
+        );
+
+        sweepStaleChatWidgets();
         await waitFor(
             () => !websockets.includes(stalledServerSocket),
-            "the stalled client to leave the registry"
+            "the stalled client to leave the registry after the second sweep"
         );
         assert.ok(
             websockets.includes(responsiveServerSocket),
@@ -380,22 +388,54 @@ test("an empty allowlist environment variable rejects every browser origin", asy
     }
 });
 
-test("allowlist entries are trimmed and ignore a trailing slash", async () => {
+test("the wildcard allowlist logs a warning naming what it gives up", async () => {
     const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
-    process.env.OVERLAY_ALLOWED_ORIGINS = ` ${OVERRIDE_ORIGIN}/ , http://127.0.0.1:8081`;
+    process.env.OVERLAY_ALLOWED_ORIGINS = "*";
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => {
+        warnings.push(args.join(" "));
+        originalWarn(...args);
+    };
+
+    try {
+        await restartServer();
+        assert.ok(
+            warnings.some((warning) => warning.includes("accepts every origin")),
+            "the wildcard is called out at startup"
+        );
+    } finally {
+        console.warn = originalWarn;
+        if (previousOrigins === undefined) {
+            delete process.env.OVERLAY_ALLOWED_ORIGINS;
+        } else {
+            process.env.OVERLAY_ALLOWED_ORIGINS = previousOrigins;
+        }
+        await restartServer();
+    }
+});
+
+test("allowlist entries are trimmed, deduplicated by form, and matched canonically", async () => {
+    const previousOrigins = process.env.OVERLAY_ALLOWED_ORIGINS;
+    // A trailing slash, padding, an uppercase scheme, and a trailing host dot all appear here.
+    process.env.OVERLAY_ALLOWED_ORIGINS = ` ${OVERRIDE_ORIGIN.toUpperCase()}/ , http://localhost.:8081`;
     await restartServer();
 
     try {
-        const client = await connectClient({ origin: OVERRIDE_ORIGIN });
+        const overrideClient = await connectClient({ origin: OVERRIDE_ORIGIN });
+        const dottedClient = await connectClient({ origin: "http://localhost:8081" });
+        await waitForClientCount(2);
+
         try {
-            const messages = collectMessages(client);
+            const messages = collectMessages(overrideClient);
             sendToAllChatWidgets({ kiawaAction: "Message", message: "normalized" });
             await waitFor(
                 () => messages.length === 1,
                 "the normalized origin to receive the broadcast"
             );
         } finally {
-            await closeClient(client);
+            await closeClient(overrideClient);
+            await closeClient(dottedClient);
         }
     } finally {
         if (previousOrigins === undefined) {
@@ -427,6 +467,11 @@ test("connections beyond the client cap are rejected without disturbing the rest
             await waitFor(() => thirdCloseCode !== null, "the excess client to be turned away");
             assert.equal(thirdCloseCode, 1013, "the excess client is turned away with try-again-later");
             assert.equal(websockets.length, 2, "the cap keeps the registry at its limit");
+            assert.equal(
+                thirdClient.readyState,
+                WebSocket.CLOSED,
+                "the refused socket is closed, not just unregistered"
+            );
 
             sendToAllChatWidgets({ kiawaAction: "Message", message: "still full" });
             await waitFor(
