@@ -425,3 +425,56 @@ test("Kiara_bot catches rejected chat handler promises", async () => {
 
     assert.equal(handled, false);
 });
+
+test("messageHandler forwards resolved badges in the overlay payload", async () => {
+    const {
+        getBadgeVersion,
+        messageHandler,
+        resetBadgeCache,
+        setBadgeFetchDefaults,
+        websockets
+    } = await import("../../Kiara_bot.js");
+    const badgeImage = "https://example.test/subscriber-badge.png";
+    const sentPayloads = [];
+    const connection = {
+        readyState: WebSocket.OPEN,
+        send(payload) {
+            sentPayloads.push(JSON.parse(payload));
+        }
+    };
+
+    websockets.push(connection);
+    resetBadgeCache();
+    setBadgeFetchDefaults({
+        async channel() {
+            return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: badgeImage }] }];
+        },
+        async global() {
+            return [];
+        }
+    });
+
+    try {
+        await getBadgeVersion("subscriber", "1");
+
+        await messageHandler({
+            chatter_user_id: "synthetic-chatter",
+            chatter_user_name: "synthetic-chatter",
+            chatter_user_login: "kiawa_bot",
+            message: { text: "hello overlay" },
+            badges: [
+                { set_id: "subscriber", id: "1" },
+                { set_id: "unknown", id: "9" }
+            ]
+        }, { notify: async () => {} });
+    } finally {
+        websockets.splice(websockets.indexOf(connection), 1);
+        setBadgeFetchDefaults();
+        resetBadgeCache();
+    }
+
+    const overlayMessage = sentPayloads.find((payload) => payload.kiawaAction === "Message");
+    assert.ok(overlayMessage, "the overlay must receive the chat message");
+    assert.equal(overlayMessage.messageBadges.length, 1, "unknown badge versions must be filtered out");
+    assert.equal(overlayMessage.messageBadges[0].image_url_4x, badgeImage);
+});

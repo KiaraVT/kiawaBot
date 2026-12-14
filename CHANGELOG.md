@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped ESLint from 10.15.0 to 10.16.0 and `@eslint/config-array` from 0.23.6 to 0.23.7. The release adds editor suggestions to three rules and fixes rule behavior in several others. It changes no lint result in this repository.
 - Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
 
+### Fixed
+- Resolved badge identifier collisions between global and channel Twitch badges. The badge cache now keeps each scope apart, and a channel badge wins over a global badge with the same set and version. Global versions still resolve when the channel set lacks them. Cached badges refresh every five minutes so mid-stream badge uploads reach the overlay, and failed refreshes retry at most every 30 seconds while the cached badges stay in service. A warm cache answers chat messages immediately while the refresh runs in the background, and each badge request carries a 10 second timeout. Failed refreshes log the snapshot age and warn once after 30 minutes without a successful refresh.
+
 ## [2.5.0] - 2026-12-09
 
 ### Added
