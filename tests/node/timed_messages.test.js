@@ -196,6 +196,19 @@ test("start with no timed records arms the fallback rotation", async () => {
     scheduler.stop();
 });
 
+test("an injected fallback interval replaces the built-in one", async () => {
+    const { scheduler, timers, posted } = createScheduler({ fallbackIntervalMs: 5 * MINUTE_MS });
+    await scheduler.start([]);
+
+    timers.advance(5 * MINUTE_MS);
+    assert.deepEqual(posted, [FALLBACK_COMMANDS[0]]);
+
+    timers.advance(5 * MINUTE_MS);
+    assert.deepEqual(posted, [FALLBACK_COMMANDS[0], FALLBACK_COMMANDS[1]]);
+
+    scheduler.stop();
+});
+
 test("an entry posts only while chat activity is fresh", async () => {
     let activityFresh = false;
     const { scheduler, timers, posted } = createScheduler({ isActivityFresh: () => activityFresh });
@@ -301,6 +314,35 @@ test("intervals of an hour or more keep their local wall-clock slot", async () =
     scheduler.stop();
 });
 
+test("an hourly interval keeps one post per local hour over a fall-back", async () => {
+    const zone = "America/New_York";
+    const start = DateTime.fromObject({ year: 2026, month: 11, day: 1, hour: 0, minute: 0 }, { zone });
+    const { scheduler, timers, posted } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    const firedLocalTimes = [];
+    const runTo = async (milliseconds) => {
+        timers.advance(milliseconds);
+        if (posted.length > firedLocalTimes.length) {
+            const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+            firedLocalTimes.push(local.toFormat("HH:mm"));
+        }
+    };
+
+    await runTo(60 * MINUTE_MS);
+    await runTo(60 * MINUTE_MS);
+    await runTo(60 * MINUTE_MS);
+    await runTo(60 * MINUTE_MS);
+
+    assert.deepEqual(firedLocalTimes, ["01:00", "02:00", "03:00"]);
+    assert.equal(posted.length, 3, "the repeated hour is posted once");
+
+    scheduler.stop();
+});
+
 test("a 1440-minute interval holds its local hour across a DST change", async () => {
     const zone = "America/New_York";
     const start = DateTime.fromObject({ year: 2026, month: 3, day: 7, hour: 20, minute: 0 }, { zone });
@@ -314,6 +356,32 @@ test("a 1440-minute interval holds its local hour across a DST change", async ()
     assert.deepEqual(posted, ["links"]);
     const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
     assert.equal(local.toFormat("yyyy-MM-dd HH:mm"), "2026-03-08 20:00");
+
+    scheduler.stop();
+});
+
+test("a timezone change re-anchors pending wall slots to the new zone", async () => {
+    let zone = "UTC";
+    const start = DateTime.fromObject({ year: 2026, month: 1, day: 1, hour: 0, minute: 0 }, { zone: "UTC" });
+    const { scheduler, timers, posted } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    timers.advance(60 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+
+    zone = "Asia/Tokyo";
+    scheduler.reanchorWallSlots();
+
+    timers.advance(59 * MINUTE_MS);
+    assert.deepEqual(posted, ["links"]);
+    timers.advance(MINUTE_MS);
+    assert.deepEqual(posted, ["links", "links"]);
+
+    const local = DateTime.fromMillis(timers.wallNowMs(), { zone });
+    assert.equal(local.toFormat("HH:mm"), "11:00", "the slot keeps the whole-hour label");
 
     scheduler.stop();
 });
@@ -464,6 +532,54 @@ test("the live poll sets, clears, and recovers the flag", async () => {
         assert.equal(kiaraBot.isStreamLive(), true);
     } finally {
         console.error = originalError;
+    }
+});
+
+test("a live poll tick asks the reader to skip streak bookkeeping", async () => {
+    const received = [];
+    const fetchInfo = async (id, type, first, options) => {
+        received.push(options);
+        return { online: true, data: [] };
+    };
+
+    await kiaraBot.pollStreamLive({ fetchInfo });
+    assert.equal(received[0].trackStreak, false);
+    assert.equal(kiaraBot.isStreamLive(), true);
+
+    await kiaraBot.refreshStreamLive({ fetchInfo });
+    assert.equal(received[1].trackStreak, true, "the startup check still records the streak");
+});
+
+test("a poll tick leaves the streak state and its warning alone", async () => {
+    const streakPath = path.join(TEMP_DIRECTORY, "streaks.json");
+    const startedAt = "2026-12-14T09:00:00Z";
+    fs.writeFileSync(streakPath, JSON.stringify({
+        Last_Stream: { Start: "2026-12-13T09:00:00Z", End: "2026-12-13T12:00:00Z" },
+        Current_Stream: { Start: startedAt },
+        Users: {}
+    }, null, 2));
+    const before = fs.readFileSync(streakPath, "utf8");
+    const fetch = async () => ({ data: [{ started_at: startedAt }] });
+    const warnings = [];
+    const originalInfo = console.info;
+    const originalWarn = console.warn;
+    console.info = () => {};
+    console.warn = (message) => warnings.push(String(message));
+    try {
+        const polled = await kiaraBot.getStreamInfo("1", "all", "1", { trackStreak: false, fetch, streakPath });
+        assert.equal(polled.online, true);
+        assert.deepEqual(warnings, [], "the poll stays quiet");
+        assert.equal(fs.readFileSync(streakPath, "utf8"), before, "the poll leaves the streak file alone");
+
+        await kiaraBot.getStreamInfo("1", "all", "1", { fetch, streakPath });
+        assert.equal(
+            warnings.some((warning) => warning.includes("restarted_within_window")),
+            true,
+            "the tracked check still reports the restart window"
+        );
+    } finally {
+        console.info = originalInfo;
+        console.warn = originalWarn;
     }
 });
 

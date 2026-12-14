@@ -2092,7 +2092,7 @@ if (isMainModule) {
         void refreshStreamLive();
     }, 2000);
     livePollTimer = setInterval(() => {
-        void refreshStreamLive();
+        void pollStreamLive();
     }, LIVE_POLL_INTERVAL_MS);
 }
 
@@ -2101,12 +2101,16 @@ if (isMainModule) {
  * A failed read clears the flag, because unknown status counts as offline.
  *
  * @param {object} [options] Test-only injection seam for the API read.
+ * @param {Function} [options.fetchInfo] Replaces the API read.
+ * @param {boolean} [options.trackStreak=true] Runs the streak bookkeeping.
+ * @param {string} [options.streakPath] Replaces the streak file path.
  * @returns {Promise<void>}
  */
 export async function refreshStreamLive(options = {}) {
     const fetchInfo = options.fetchInfo || getStreamInfo;
+    const trackStreak = options.trackStreak !== false;
     try {
-        const result = await fetchInfo(broadcasterID, 'all', '1');
+        const result = await fetchInfo(broadcasterID, 'all', '1', { trackStreak, streakPath: options.streakPath });
         setStreamLive(result?.online === true);
     } catch (error) {
         setStreamLive(false);
@@ -2114,18 +2118,49 @@ export async function refreshStreamLive(options = {}) {
     }
 }
 
-async function getStreamInfo(broadcaster_id, type, first) {
-    console.info('[Stream] Updating Stream Start Time');
+/**
+ * One recurring live-status tick.
+ * The poll skips the streak bookkeeping, because `stream.online` already runs it
+ * and a repeat would warn on every tick for an unchanged stream start.
+ *
+ * @param {object} [options] Test-only injection seam for the API read.
+ * @returns {Promise<void>}
+ */
+export async function pollStreamLive(options = {}) {
+    await refreshStreamLive({ ...options, trackStreak: false });
+}
+
+/**
+ * Read the stream info and, unless disabled, record the stream start for streaks.
+ *
+ * @param {string} broadcaster_id
+ * @param {string} type
+ * @param {string} first
+ * @param {object} [options]
+ * @param {boolean} [options.trackStreak=true] Runs the streak bookkeeping.
+ * @param {Function} [options.fetch] Replaces the API read.
+ * @param {string} [options.streakPath] Replaces the streak file path.
+ * @returns {Promise<{online: boolean, data: unknown[]}>}
+ */
+export async function getStreamInfo(broadcaster_id, type, first, options = {}) {
+    const trackStreak = options.trackStreak !== false;
+    const apiGet = options.fetch || apiGetRequest;
+    const streakPath = options.streakPath || streak_Path;
+    if (trackStreak) {
+        console.info('[Stream] Updating Stream Start Time');
+    }
     try {
-        const data = await apiGetRequest('streams', { user_id: broadcaster_id, type: type, first: first });
+        const data = await apiGet('streams', { user_id: broadcaster_id, type: type, first: first });
         const streamList = data?.data;
         if (!Array.isArray(streamList) || streamList.length === 0 || !streamList[0]) {
-            console.info('[Stream] Stream is offline, will not update streaks');
+            if (trackStreak) {
+                console.info('[Stream] Stream is offline, will not update streaks');
+            }
             return { online: false, data: [] };
         }
         const startedAt = streamList[0]?.started_at;
-        if (startedAt) {
-            const streakResult = processStreamStartStreak(streak_Path, startedAt, {
+        if (trackStreak && startedAt) {
+            const streakResult = processStreamStartStreak(streakPath, startedAt, {
                 readFn: jsonfile.readFileSync,
                 writeFn: writeAtomicSync,
                 onStreakReset: () => {
@@ -3081,7 +3116,11 @@ async function messageHandler(tags, options = {}) {
                 } catch (err) {
                     console.error("[Streaks] Failed to persist updated timezone to streaks file:", err.message);
                 }
+                const rearmed = timedMessagesScheduler.reanchorWallSlots();
                 postMessage(botID, `Streamer timezone updated. Current offset: ${getStreamerUtcOffset()} (${getStreamerIsoString()}).`);
+                if (rearmed > 0) {
+                    console.info(`[Timers] Re-anchored ${rearmed} pending timer slot(s) to the new timezone.`);
+                }
             } else {
                 postMessage(botID, `Invalid timezone or offset "${rawZone}". Please provide a valid IANA zone or UTC offset.`);
             }

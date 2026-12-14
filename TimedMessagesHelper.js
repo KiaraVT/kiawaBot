@@ -197,6 +197,7 @@ function buildEntries(records, logger) {
             retryHandle: null,
             nextDueMs: 0,
             nextWallDueMs: 0,
+            anchorWallMs: 0,
             retries: 0
         });
     });
@@ -249,7 +250,10 @@ export class TimedMessagesScheduler {
         this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
         this.maxQueueLength = options.maxQueueLength ?? MAX_QUEUE_LENGTH;
         this.maxJitterMs = options.maxJitterMs ?? DEFAULT_MAX_JITTER_MS;
-        this.fallbackIntervalMs = options.fallbackIntervalMs ?? FALLBACK_INTERVAL_MS;
+        const fallbackIntervalMs = options.fallbackIntervalMs ?? FALLBACK_INTERVAL_MS;
+        this.fallbackIntervalMinutes = Number.isFinite(fallbackIntervalMs) && fallbackIntervalMs > 0
+            ? fallbackIntervalMs / MINUTE_MS
+            : FALLBACK_INTERVAL_MINUTES;
         this.fallbackCommands = options.fallbackCommands || FALLBACK_COMMANDS;
 
         this.entries = [];
@@ -374,6 +378,7 @@ export class TimedMessagesScheduler {
             existing.tag = tag;
             existing.intervalMinutes = intervalMinutes;
             existing.nextWallDueMs = 0;
+            existing.anchorWallMs = 0;
             this.#armEntry(existing, true);
             return true;
         }
@@ -391,6 +396,7 @@ export class TimedMessagesScheduler {
             retryHandle: null,
             nextDueMs: 0,
             nextWallDueMs: 0,
+            anchorWallMs: 0,
             retries: 0
         };
         this.entries.push(entry);
@@ -421,10 +427,54 @@ export class TimedMessagesScheduler {
     }
 
     /**
+     * Build the fallback rotation item.
+     *
+     * @returns {object}
+     */
+    #createFallbackItem() {
+        return {
+            fallback: true,
+            nextHandle: null,
+            retryHandle: null,
+            nextDueMs: 0,
+            nextWallDueMs: 0,
+            anchorWallMs: 0,
+            retries: 0
+        };
+    }
+
+    /**
      * @returns {boolean}
      */
     isFallbackActive() {
         return this.fallback !== null;
+    }
+
+    /**
+     * Rebuild every pending wall-clock slot in the current streamer timezone.
+     * Call after the timezone changes so the next slot keeps its local label
+     * instead of firing at the previous zone's hour.
+     *
+     * @returns {number} Number of re-armed entries.
+     */
+    reanchorWallSlots() {
+        if (!this.started || this.stopped || this.paused) {
+            return 0;
+        }
+        let rearmed = 0;
+        for (const entry of [...this.entries]) {
+            if (!isWallClockInterval(entry.intervalMinutes) || entry.anchorWallMs === 0) {
+                continue;
+            }
+            this.#clearItemTimers(entry);
+            if (this.#scheduleNextWallSlot(entry, entry.intervalMinutes, entry.anchorWallMs)) {
+                rearmed += 1;
+                continue;
+            }
+            this.#warnUnusableZone();
+            this.#scheduleInterval(entry, entry.intervalMinutes, true);
+        }
+        return rearmed;
     }
 
     /**
@@ -445,7 +495,7 @@ export class TimedMessagesScheduler {
             return;
         }
         this.#clearQueue();
-        this.fallback = { fallback: true, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+        this.fallback = this.#createFallbackItem();
     }
 
     /**
@@ -491,7 +541,7 @@ export class TimedMessagesScheduler {
     #enterFallbackMode() {
         this.#clearQueue();
         if (!this.fallback) {
-            this.fallback = { fallback: true, nextHandle: null, retryHandle: null, nextDueMs: 0, retries: 0 };
+            this.fallback = this.#createFallbackItem();
         }
         this.#armFallback();
     }
@@ -504,7 +554,7 @@ export class TimedMessagesScheduler {
         if (!this.fallback || !this.started || this.stopped || this.paused) {
             return;
         }
-        this.#armItem(this.fallback, FALLBACK_INTERVAL_MINUTES, resetDue);
+        this.#armItem(this.fallback, this.fallbackIntervalMinutes, resetDue);
     }
 
     /**
@@ -540,6 +590,10 @@ export class TimedMessagesScheduler {
             const anchorWallMs = firstArm ? this.wallNowMs() : item.nextWallDueMs;
             const nextWallDueMs = this.#addIntervalMinutes(anchorWallMs, intervalMinutes);
             if (nextWallDueMs !== null) {
+                if (firstArm) {
+                    // Keep the untweaked slot so a later zone change can rebuild the cadence.
+                    item.anchorWallMs = anchorWallMs;
+                }
                 item.nextWallDueMs = nextWallDueMs + (firstArm ? this.#pickJitter() : 0);
                 this.#scheduleItem(item, intervalMinutes, item.nextWallDueMs - this.wallNowMs());
                 return;
@@ -562,6 +616,7 @@ export class TimedMessagesScheduler {
         const base = resetDue || item.nextDueMs === 0 ? this.now() : item.nextDueMs;
         const jitter = resetDue ? this.#pickJitter() : 0;
         item.nextWallDueMs = 0;
+        item.anchorWallMs = 0;
         this.#scheduleItem(item, intervalMinutes, base + intervalMinutes * MINUTE_MS + jitter - this.now());
     }
 
@@ -586,32 +641,8 @@ export class TimedMessagesScheduler {
      */
     #advanceItem(item, intervalMinutes) {
         if (isWallClockInterval(intervalMinutes) && item.nextWallDueMs > 0) {
-            let nextWallDueMs = item.nextWallDueMs;
-            for (let step = 0; step < MAX_CATCH_UP_STEPS; step += 1) {
-                nextWallDueMs = this.#addIntervalMinutes(nextWallDueMs, intervalMinutes);
-                if (nextWallDueMs === null) {
-                    break;
-                }
-                if (nextWallDueMs > this.wallNowMs()) {
-                    item.nextWallDueMs = nextWallDueMs;
-                    this.#scheduleItem(item, intervalMinutes, nextWallDueMs - this.wallNowMs());
-                    return;
-                }
-            }
-            if (nextWallDueMs !== null) {
-                const nowWallMs = this.wallNowMs();
-                if (nextWallDueMs > nowWallMs) {
-                    item.nextWallDueMs = nextWallDueMs;
-                    this.#scheduleItem(item, intervalMinutes, nextWallDueMs - nowWallMs);
-                    return;
-                }
-                // The catch-up bound was reached; restart the cadence from now.
-                const resynced = this.#addIntervalMinutes(nowWallMs, intervalMinutes);
-                if (resynced !== null) {
-                    item.nextWallDueMs = resynced;
-                    this.#scheduleItem(item, intervalMinutes, resynced - nowWallMs);
-                    return;
-                }
+            if (this.#scheduleNextWallSlot(item, intervalMinutes, item.nextWallDueMs)) {
+                return;
             }
             this.#warnUnusableZone();
         }
@@ -621,8 +652,42 @@ export class TimedMessagesScheduler {
         for (let step = 0; step < MAX_CATCH_UP_STEPS && nextDueMs <= this.now(); step += 1) {
             nextDueMs += intervalMs;
         }
-        item.nextWallDueMs = 0;
         this.#scheduleItem(item, intervalMinutes, nextDueMs - this.now());
+    }
+
+    /**
+     * Walk a wall-anchored item forward from a base slot and schedule the first
+     * slot in the future.
+     *
+     * @param {object} item
+     * @param {number} intervalMinutes
+     * @param {number} baseWallMs
+     * @returns {boolean} false when the streamer timezone cannot resolve a slot.
+     */
+    #scheduleNextWallSlot(item, intervalMinutes, baseWallMs) {
+        let nextWallDueMs = baseWallMs;
+        for (let step = 0; step < MAX_CATCH_UP_STEPS; step += 1) {
+            nextWallDueMs = this.#addIntervalMinutes(nextWallDueMs, intervalMinutes);
+            if (nextWallDueMs === null) {
+                return false;
+            }
+            const nowWallMs = this.wallNowMs();
+            if (nextWallDueMs > nowWallMs) {
+                item.nextWallDueMs = nextWallDueMs;
+                this.#scheduleItem(item, intervalMinutes, nextWallDueMs - nowWallMs);
+                return true;
+            }
+        }
+
+        // The catch-up bound was reached; restart the cadence from now.
+        const nowWallMs = this.wallNowMs();
+        const resynced = this.#addIntervalMinutes(nowWallMs, intervalMinutes);
+        if (resynced === null) {
+            return false;
+        }
+        item.nextWallDueMs = resynced;
+        this.#scheduleItem(item, intervalMinutes, resynced - nowWallMs);
+        return true;
     }
 
     /**
@@ -671,9 +736,11 @@ export class TimedMessagesScheduler {
             if (!base.isValid) {
                 return null;
             }
-            // Whole days keep the local hour across DST; the remainder is elapsed.
-            const days = Math.floor(minutes / MAX_INTERVAL_MINUTES);
-            const next = base.plus({ days, minutes: minutes % MAX_INTERVAL_MINUTES });
+            // Move the local label, not the elapsed time: the wall fields travel as
+            // if they were UTC and then resolve in the zone again. A repeated hour
+            // lands on its first occurrence and a skipped hour moves forward.
+            const nextWall = base.setZone("utc", { keepLocalTime: true }).plus({ minutes });
+            const next = nextWall.setZone(zone, { keepLocalTime: true });
             return next.isValid ? next.toMillis() : null;
         } catch (error) {
             this.logger.warn("[Timers] Wall-clock conversion failed:", error);
