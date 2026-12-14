@@ -30,6 +30,9 @@ const LOOPBACK_ORIGIN = "http://127.0.0.1:8081";
 const OVERRIDE_ORIGIN = "http://overlay.test:9000";
 const REFUSED_ORIGIN = "https://evil.example";
 const CHATWIDGET_PATH = new URL("../../webserver/www/chatwidget.html", import.meta.url);
+// Floor for the page's terminal exit fallback delay. Mirrors DEFAULT_MESSAGE_EXIT_DURATION_MS;
+// the fallback margin stays unpinned so it can be retuned in the source alone.
+const DEFAULT_MESSAGE_EXIT_DURATION_MS = 200;
 
 const openClients = new Set();
 let server = ensureWebSocketServer({ port: 0, exitOnServerError: false });
@@ -1101,6 +1104,26 @@ function hideComputedTransitionDuration(window, element) {
     };
 }
 
+/**
+ * Asserts one fallback timer was scheduled at or after the resolved exit duration.
+ * The page adds its own cushion, so this pins the resolved floor and a loose ceiling
+ * instead of the internal margin.
+ * @param {number[]} delays
+ * @param {number} resolvedDurationMs
+ */
+function assertFallbackDelay(delays, resolvedDurationMs) {
+    assert.equal(delays.length, 1, "exactly one fallback timer is scheduled");
+    assert.ok(Number.isFinite(delays[0]), "the fallback delay is a finite number");
+    assert.ok(
+        delays[0] >= resolvedDurationMs,
+        `the fallback waits the resolved ${resolvedDurationMs} ms, not a shorter source`
+    );
+    assert.ok(
+        delays[0] < resolvedDurationMs + 1000,
+        `the fallback does not wait far past the resolved ${resolvedDurationMs} ms`
+    );
+}
+
 test("an incoming message starts its entry animation in the same task", async () => {
     const page = await openOverlayPage();
     try {
@@ -1361,9 +1384,8 @@ test("a calc() exit duration reaches the fallback at the resolved length", async
             page.dom.window.handleMessageDelete({ message_id: messageID });
         });
 
-        // 900 ms resolved from the calc(), plus the fallback margin. A duration taken from
-        // the default constant would schedule 300 ms instead.
-        assert.deepEqual(delays, [1000], "the resolved calc() duration plus the margin");
+        // A duration taken from the default constant would schedule 300 ms instead.
+        assertFallbackDelay(delays, 900);
         await waitFor(() => !message.isConnected, "the calc() duration to finish");
     } finally {
         await closeOverlayPage(page);
@@ -1380,7 +1402,8 @@ test("a seconds exit duration is scaled to milliseconds", async () => {
             page.dom.window.handleMessageDelete({ message_id: messageID });
         });
 
-        assert.deepEqual(delays, [500], "0.4s scales to 400 ms plus the margin");
+        // A millisecond reading of "0.4s" (0.4 ms) falls below this floor.
+        assertFallbackDelay(delays, 400);
         await waitFor(() => !message.isConnected, "the seconds duration to finish");
     } finally {
         await closeOverlayPage(page);
@@ -1388,7 +1411,7 @@ test("a seconds exit duration is scaled to milliseconds", async () => {
 });
 
 test("an unreadable computed duration falls back to the exit property", async () => {
-    const page = await openOverlayPage({ exitSpeed: "250ms" });
+    const page = await openOverlayPage({ exitSpeed: "600ms" });
     try {
         const messageID = renderMessage(page.dom.window);
         const message = page.document.querySelector(".chat-message");
@@ -1399,8 +1422,50 @@ test("an unreadable computed duration falls back to the exit property", async ()
                 page.dom.window.handleMessageDelete({ message_id: messageID });
             });
 
-            assert.deepEqual(delays, [350], "the raw exit property plus the margin");
+            // The 200 ms terminal default would fall below this floor.
+            assertFallbackDelay(delays, 600);
             await waitFor(() => !message.isConnected, "the fallback to finish");
+        } finally {
+            restoreLookup();
+        }
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("the longest duration in a list wins", async () => {
+    const page = await openOverlayPage({ exitSpeed: "100ms, 400ms" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+
+        const delays = recordTimerDelays(page.dom.window, () => {
+            page.dom.window.handleMessageDelete({ message_id: messageID });
+        });
+
+        // The first entry would fall below this floor.
+        assertFallbackDelay(delays, 400);
+        await waitFor(() => !message.isConnected, "the longest duration to finish");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("an unparsable duration everywhere still schedules the default", async () => {
+    const page = await openOverlayPage({ exitSpeed: "normal" });
+    try {
+        const messageID = renderMessage(page.dom.window);
+        const message = page.document.querySelector(".chat-message");
+        const restoreLookup = hideComputedTransitionDuration(page.dom.window, message);
+
+        try {
+            const delays = recordTimerDelays(page.dom.window, () => {
+                page.dom.window.handleMessageDelete({ message_id: messageID });
+            });
+
+            // Without the terminal default the delay computes to NaN and fires at once.
+            assertFallbackDelay(delays, DEFAULT_MESSAGE_EXIT_DURATION_MS);
+            await waitFor(() => !message.isConnected, "the default to finish");
         } finally {
             restoreLookup();
         }
@@ -1459,7 +1524,7 @@ test("the reduced motion rule targets the duration container and stops the motio
             page.dom.window.handleMessageDelete({ message_id: messageID });
         });
 
-        assert.deepEqual(delays, [0], "the resolved exit duration is zero, not the baseline");
+        assertFallbackDelay(delays, 0);
         await waitFor(() => !message.isConnected, "the message to be removed without motion");
     } finally {
         await closeOverlayPage(page);
