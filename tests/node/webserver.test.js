@@ -38,9 +38,10 @@ test("Webserver - chatwidget endpoint fills in the overlay port", async () => {
     const text = await res.text();
 
     assert.ok(!text.includes(OVERLAY_PORT_PLACEHOLDER), "no placeholder reaches the browser");
+    // The injected value is a quoted string literal; the page's own fallback is a bare number.
     assert.ok(
-        text.includes(`ws://\${location.hostname}:${DEFAULT_OVERLAY_PORT}\``),
-        "the served page dials the overlay port"
+        text.includes(`"${DEFAULT_OVERLAY_PORT}"`),
+        "the served page carries the injected overlay port"
     );
 });
 

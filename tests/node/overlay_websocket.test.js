@@ -986,6 +986,43 @@ test("a chat message reaches a rendered overlay page", async () => {
     }
 });
 
+test("a directly opened overlay page falls back to loopback and the default port", async () => {
+    await resetRegistry();
+    const template = await readFile(CHATWIDGET_PATH, "utf8");
+    // No substitution and no hostname, exactly what a file URL gives.
+    assert.ok(template.includes(OVERLAY_PORT_PLACEHOLDER), "the raw file is the unsubstituted template");
+    const requestedUrls = [];
+    const dom = new JSDOM(template, {
+        runScripts: "dangerously",
+        url: "file:///C:/overlay/chatwidget.html",
+        beforeParse(window) {
+            window.WebSocket = class extends WebSocket {
+                constructor(url) {
+                    requestedUrls.push(String(url));
+                    super(`ws://127.0.0.1:${overlayPort}`);
+                }
+            };
+            window.console = { log() {}, error: console.error, warn: console.warn };
+        }
+    });
+
+    try {
+        await waitFor(() => requestedUrls.length > 0, "the page to attempt a connection");
+        assert.equal(
+            new URL(requestedUrls[0]).origin,
+            `ws://127.0.0.1:${DEFAULT_OVERLAY_PORT}`,
+            "a file-opened page dials loopback on the default overlay port"
+        );
+        await waitForClientCount(1);
+    } finally {
+        for (const connection of [...websockets]) {
+            connection.close();
+        }
+        dom.window.close();
+        await waitForClientCount(0);
+    }
+});
+
 test("a bind failure is reported and the next call recreates the server", async () => {
     await stopServer();
     assert.equal(server, null);
@@ -1020,5 +1057,43 @@ test("a bind failure is reported and the next call recreates the server", async 
         assert.equal(messages[0].message, "after rebind");
     } finally {
         await closeClient(client);
+    }
+});
+
+test("the listener falls back to the default overlay port", async (context) => {
+    const probe = net.createServer();
+    try {
+        await new Promise((resolve, reject) => {
+            probe.once("error", reject);
+            probe.listen(DEFAULT_OVERLAY_PORT, resolve);
+        });
+    } catch (error) {
+        if (error.code !== "EADDRINUSE") {
+            throw error;
+        }
+        context.skip(`port ${DEFAULT_OVERLAY_PORT} is already in use`);
+        return;
+    }
+    await new Promise((resolve) => probe.close(resolve));
+
+    // No port option, so the listener has to use the shared default.
+    await restartServer({ port: undefined });
+
+    try {
+        assert.equal(
+            server.address().port,
+            DEFAULT_OVERLAY_PORT,
+            "the listener default is the same constant the page receives"
+        );
+        const client = await connectClient();
+        try {
+            const messages = collectMessages(client);
+            sendToAllChatWidgets({ kiawaAction: "Message", message: "on the default port" });
+            await waitFor(() => messages.length === 1, "a client on the default port to receive");
+        } finally {
+            await closeClient(client);
+        }
+    } finally {
+        await restartServer();
     }
 });

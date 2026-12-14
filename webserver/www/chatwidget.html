@@ -208,7 +208,10 @@
         }
         
         // The dashboard replaces the port placeholder when it serves this page.
-        new ChatBotConnectionManager(`ws://${location.hostname}:__OVERLAY_PORT__`, event => {
+        // The fallbacks keep a directly opened file working: a file URL has no hostname, and the placeholder is unsubstituted.
+        const overlayHost = location.hostname || "127.0.0.1";
+        const overlayPort = Number.parseInt("__OVERLAY_PORT__", 10) || 8080;
+        new ChatBotConnectionManager(`ws://${overlayHost}:${overlayPort}`, event => {
           /** @type {({kiawaAction: string, [key: string]: any})} */
           const data = JSON.parse(event.data) ; // Parse the JSON string
           if (data.kiawaAction ==="Message_Delete"){
