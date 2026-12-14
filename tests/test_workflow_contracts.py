@@ -5,7 +5,7 @@ import re
 import unittest
 
 
-PERSONAS_REF = "1649e5c9710fd85d6cca12006e344af27a5404a6"
+PERSONAS_REF = "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
 PERSONA_WORKFLOW = "persona-review.yml"
 LABEL_WORKFLOW = "persona-review-labels.yml"
 RETIRED_WORKFLOWS = ("quality-review-pr.yml", "security-review-pr.yml")

@@ -16,8 +16,8 @@ snapshot field outside the allowlist, on an oversized snapshot, on a non-ASCII t
 on client code that renders markup instead of using `textContent`.
 
 The snapshot publishes only quote ids, quote text, quote speakers, a quote total, a tracked
-viewer count, and two top-10 streak boards. Twitch user ids, quote categories, timestamps,
-timezone, and stream session state stay private.
+viewer count, and two streak boards of up to ten rows each. Twitch user ids, quote categories,
+timestamps, timezone, and stream session state stay private.
 
 ## Export
 
@@ -29,7 +29,7 @@ publishes half a snapshot. Paths can be overridden with `--quotes`, `--streaks`,
 `--root`. Every path must resolve inside the repository root.
 
 Publishing caps are `MAX_QUOTES` at 500 newest quotes, 500 characters of quote text, 100
-characters of a name, and 10 rows per streak board.
+characters of a name, and ten rows per streak board.
 
 ## Review And Publish
 

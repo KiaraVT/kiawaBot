@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added a GitHub Pages site under `site/` that publishes chat quotes, a quote total, and attendance streak boards. `npm run export:public` builds the committed snapshot from the private stores, and `scripts/check_public_site.py` enforces the published field set.
 - Added the `.github/workflows/pages.yml` deploy workflow. Validation holds read-only permissions, and deploy holds `pages: write` and `id-token: write` only.
 - Added `docs/public-site.md` and a pull request checklist for snapshot exports.
+- Extended `AGENTS.md` with a workflow section, commit attribution requirements, a label-change prohibition, and prose style guidance adopted from `abuzucom/agents` and `abuzucom/portableops`.
+
+### Changed
+- Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.
+- Refreshed the embedded `QUALITY.md` and `AUDIT.md` policy text to match the `agents-personas` `v1.6.2` release, and updated the policy drift digests for both files. The `generay`, `adorno`, and `havel` policy files did not change upstream.
+- Documented the upstream failure comment. The engine posts one comment with the marker `persona-review-failed: <check name>` when a review ends without a verdict. The annotation job does not annotate that comment.
+- Bumped Axios from 1.21.1 to 1.22.0. The release rejects a nullish request URL and a negative timeout, and it vendors the proxy environment helper, which drops the `proxy-from-env` dependency.
+- Bumped `ws` from 8.23.0 to 8.23.1. The release rejects an invalid `Sec-WebSocket-Version` header and a non-decimal `windowBits` value, and it no longer masks a `SharedArrayBuffer` in place. The `ws` override moves to the same version.
+- Bumped ESLint from 10.15.0 to 10.16.0 and `@eslint/config-array` from 0.23.6 to 0.23.7. The release adds editor suggestions to three rules and fixes rule behavior in several others. It changes no lint result in this repository.
+- Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
 
 ## [2.5.0] - 2026-12-09
 
