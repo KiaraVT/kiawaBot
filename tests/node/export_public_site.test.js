@@ -104,6 +104,28 @@ test("drops entries without a usable id or text", () => {
     assert.equal(snapshot.stats.quoteCount, 1);
 });
 
+test("drops zero and negative ids and rounds fractional ids", () => {
+    const snapshot = snapshotOf(
+        quotesStore(quote(0, "zero"), quote(-3, "negative"), quote("1.6", "fractional")),
+        {}
+    );
+    assert.deepEqual(snapshot.quotes.map((entry) => entry.id), [2]);
+    assert.equal(snapshot.quotes[0].text, "fractional");
+    assert.equal(snapshot.stats.quoteCount, 1);
+});
+
+test("rejects an invalid generatedAt date", () => {
+    const quotes = quotesStore(quote(1, "body"));
+    assert.throws(
+        () => buildPublicSnapshot({ quotes, streaks: {}, generatedAt: new Date(Number.NaN) }),
+        /generatedAt/
+    );
+    assert.throws(
+        () => buildPublicSnapshot({ quotes, streaks: {}, generatedAt: "2026-12-13" }),
+        /generatedAt/
+    );
+});
+
 test("ranks current and best streaks with a name tie-break", () => {
     const streaks = streaksStore({
         1: { User_Name: "carol", Streak: 4, Best_Streak: 4 },
@@ -202,12 +224,40 @@ test("main writes the snapshot and creates the output directory", () => {
     }
 });
 
-test("main fails with a readable message when a store is missing", () => {
+test("fails with a message naming the unreadable store and its path", () => {
     const root = createWorkspace();
+    const quotesPath = path.join(root, "data", "quotes.json");
+    const messages = [];
+    const originalError = console.error;
+    console.error = (message) => messages.push(message);
     try {
-        fs.rmSync(path.join(root, "data", "quotes.json"));
+        fs.rmSync(quotesPath);
         const exitCode = main(["--root", root, "--out", "site/data/public.json"]);
         assert.equal(exitCode, 1);
+        assert.equal(fs.existsSync(path.join(root, "site", "data", "public.json")), false);
+        const text = messages.join("\n");
+        assert.match(text, /cannot read quotes store/);
+        assert.ok(text.includes(quotesPath), `message must name ${quotesPath}`);
+    } finally {
+        console.error = originalError;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("rejects an unknown flag without writing a snapshot", () => {
+    const root = createWorkspace();
+    try {
+        assert.equal(main(["--root", root, "--outt", "site/data/public.json"]), 1);
+        assert.equal(fs.existsSync(path.join(root, "site", "data", "public.json")), false);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("rejects a flag without a value", () => {
+    const root = createWorkspace();
+    try {
+        assert.equal(main(["--root", root, "--out"]), 1);
         assert.equal(fs.existsSync(path.join(root, "site", "data", "public.json")), false);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });

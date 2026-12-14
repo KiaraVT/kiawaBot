@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const APP_URL = pathToFileURL(fileURLToPath(new URL("../../site/app.js", import.meta.url))).href;
+const SELECTORS = [
+    "#quote-list",
+    "#quote-empty",
+    "#result-count",
+    "#query",
+    "#quote-count",
+    "#viewer-count",
+    "#current-list",
+    "#best-list",
+    "#generated-at"
+];
+
+let loadCount = 0;
+
+function createElement(tagName) {
+    return {
+        tagName: tagName.toUpperCase(),
+        children: [],
+        className: "",
+        hidden: false,
+        textContent: "",
+        dateTime: "",
+        value: "",
+        listeners: new Map(),
+        append(...nodes) {
+            this.children.push(...nodes);
+        },
+        replaceChildren(...nodes) {
+            this.children = nodes;
+        },
+        addEventListener(type, handler) {
+            const handlers = this.listeners.get(type) || [];
+            handlers.push(handler);
+            this.listeners.set(type, handlers);
+        },
+        dispatch(type) {
+            for (const handler of this.listeners.get(type) || []) {
+                handler({ type });
+            }
+        }
+    };
+}
+
+function snapshotFixture(overrides = {}) {
+    return {
+        version: 1,
+        generatedAt: "2026-12-13T00:00:00.000Z",
+        quotes: [
+            { id: 1, text: "oldest line", speaker: "alice" },
+            { id: 2, text: "middle line", speaker: null },
+            { id: 3, text: "newest line", speaker: "bob" }
+        ],
+        stats: {
+            quoteCount: 1234,
+            streaks: {
+                trackedViewers: 2345,
+                topCurrent: [
+                    { rank: 1, displayName: "alice", streak: 4 },
+                    { rank: 2, displayName: "bob", streak: 1 }
+                ],
+                topBest: [{ rank: 1, displayName: "carol", bestStreak: 12 }]
+            }
+        },
+        ...overrides
+    };
+}
+
+async function flush() {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Load the real client script against a stub document.
+ * @param {{ snapshot?: object, response?: () => Promise<object> }} options
+ */
+async function loadApp(options = {}) {
+    const elements = new Map();
+    for (const selector of SELECTORS) {
+        elements.set(selector, createElement("div"));
+    }
+    const fetchImpl = options.response || (async () => ({ ok: true, json: async () => options.snapshot }));
+    globalThis.document = {
+        querySelector(selector) {
+            return elements.get(selector) || null;
+        },
+        createElement
+    };
+    globalThis.fetch = fetchImpl;
+    loadCount += 1;
+    await import(`${APP_URL}?case=${loadCount}`);
+    await flush();
+    return elements;
+}
+
+function unload() {
+    delete globalThis.document;
+    delete globalThis.fetch;
+}
+
+function quoteTexts(elements) {
+    return elements.get("#quote-list").children.map((item) => item.children[0].textContent);
+}
+
+function attributions(elements) {
+    return elements.get("#quote-list").children.map((item) => item.children[1].textContent);
+}
+
+test("renders quotes newest first with attribution and counts", async () => {
+    try {
+        const elements = await loadApp({ snapshot: snapshotFixture() });
+
+        assert.deepEqual(quoteTexts(elements), ["newest line", "middle line", "oldest line"]);
+        assert.deepEqual(attributions(elements), ["bob", "Unattributed quote", "alice"]);
+        assert.equal(elements.get("#quote-count").textContent, "1,234");
+        assert.equal(elements.get("#viewer-count").textContent, "2,345");
+        assert.equal(elements.get("#result-count").textContent, "3 quotes");
+        assert.equal(elements.get("#quote-empty").hidden, true);
+        assert.equal(elements.get("#generated-at").dateTime, "2026-12-13T00:00:00.000Z");
+        assert.deepEqual(
+            elements.get("#current-list").children.map((item) => item.children[0].textContent),
+            ["1. alice", "2. bob"]
+        );
+        assert.deepEqual(
+            elements.get("#best-list").children.map((item) => item.children[0].textContent),
+            ["1. carol"]
+        );
+    } finally {
+        unload();
+    }
+});
+
+test("filters quotes by text and by speaker", async () => {
+    try {
+        const elements = await loadApp({ snapshot: snapshotFixture() });
+        const query = elements.get("#query");
+
+        query.value = "middle";
+        query.dispatch("input");
+        assert.deepEqual(quoteTexts(elements), ["middle line"]);
+        assert.equal(elements.get("#result-count").textContent, "1 of 3 quotes");
+
+        query.value = "ALICE";
+        query.dispatch("input");
+        assert.deepEqual(quoteTexts(elements), ["oldest line"]);
+    } finally {
+        unload();
+    }
+});
+
+test("reports a search with no matches and restores the list", async () => {
+    try {
+        const elements = await loadApp({ snapshot: snapshotFixture() });
+        const query = elements.get("#query");
+
+        query.value = "zebra";
+        query.dispatch("input");
+        assert.deepEqual(quoteTexts(elements), []);
+        assert.equal(elements.get("#quote-empty").hidden, false);
+        assert.equal(elements.get("#quote-empty").textContent, "No quotes match that search.");
+
+        query.value = "";
+        query.dispatch("input");
+        assert.equal(quoteTexts(elements).length, 3);
+        assert.equal(elements.get("#quote-empty").hidden, true);
+    } finally {
+        unload();
+    }
+});
+
+test("shows the empty state for an empty archive", async () => {
+    try {
+        const elements = await loadApp({
+            snapshot: snapshotFixture({
+                quotes: [],
+                stats: { quoteCount: 0, streaks: { trackedViewers: 0, topCurrent: [], topBest: [] } }
+            })
+        });
+
+        assert.deepEqual(quoteTexts(elements), []);
+        assert.equal(elements.get("#quote-empty").hidden, false);
+        assert.equal(elements.get("#quote-empty").textContent, "No quotes published yet.");
+        assert.equal(elements.get("#result-count").textContent, "0 quotes");
+        assert.equal(elements.get("#viewer-count").textContent, "0");
+    } finally {
+        unload();
+    }
+});
+
+test("keeps the placeholder date when generatedAt is unusable", async () => {
+    try {
+        const elements = await loadApp({ snapshot: snapshotFixture({ generatedAt: "not a date" }) });
+        assert.equal(elements.get("#generated-at").dateTime, "");
+        assert.equal(elements.get("#generated-at").textContent, "");
+    } finally {
+        unload();
+    }
+});
+
+test("tolerates a snapshot with missing sections", async () => {
+    try {
+        const elements = await loadApp({ snapshot: { version: 1, generatedAt: "2026-12-13T00:00:00.000Z" } });
+        assert.deepEqual(quoteTexts(elements), []);
+        assert.equal(elements.get("#quote-count").textContent, "0");
+        assert.equal(elements.get("#viewer-count").textContent, "0");
+    } finally {
+        unload();
+    }
+});
+
+test("reports an unavailable response", async () => {
+    try {
+        const elements = await loadApp({ response: async () => ({ ok: false, status: 404 }) });
+        assert.equal(elements.get("#result-count").textContent, "The public archive is unavailable.");
+    } finally {
+        unload();
+    }
+});
+
+test("reports a rejected fetch", async () => {
+    try {
+        const elements = await loadApp({
+            response: async () => {
+                throw new Error("network down");
+            }
+        });
+        assert.equal(elements.get("#result-count").textContent, "network down");
+    } finally {
+        unload();
+    }
+});

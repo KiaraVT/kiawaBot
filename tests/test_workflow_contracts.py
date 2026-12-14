@@ -378,6 +378,26 @@ PAGES_WORKFLOW = "pages.yml"
 PINNED_ACTION_PATTERN = re.compile(r"@[0-9a-f]{40}$")
 
 
+def extract_permissions_block(content: str) -> dict[str, str]:
+    """Return the workflow level permissions mapping."""
+    permissions: dict[str, str] = {}
+    in_block = False
+    for line in content.splitlines():
+        if line == "permissions:":
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if line and not line.startswith(" "):
+            break
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        permissions[key.strip()] = value.strip()
+    return permissions
+
+
 class PagesWorkflowContractsTestCase(unittest.TestCase):
     """Verify the Pages deploy workflow keeps validation and deploy separate."""
 
@@ -404,7 +424,20 @@ class PagesWorkflowContractsTestCase(unittest.TestCase):
         self.assertIn("persist-credentials: false", self.content)
 
     def test_workflow_level_permissions_are_read_only(self) -> None:
-        self.assertIn("\npermissions:\n  contents: read\n", self.content)
+        permissions = extract_permissions_block(self.content)
+        self.assertIn("contents", permissions)
+        for name, value in permissions.items():
+            self.assertEqual(value, "read", f"{name} must be a read scope")
+
+    def test_permission_parser_accepts_an_added_read_scope(self) -> None:
+        mutated = self.content.replace(
+            "permissions:\n  contents: read",
+            "permissions:\n  contents: read\n  packages: read",
+            1,
+        )
+        self.assertEqual(
+            extract_permissions_block(mutated), {"contents": "read", "packages": "read"}
+        )
 
     def test_validate_job_holds_no_deploy_permission(self) -> None:
         validate = self.jobs["validate"]

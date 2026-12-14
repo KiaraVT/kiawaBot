@@ -10,6 +10,7 @@ export default [
                 setTimeout: "readonly",
                 clearTimeout: "readonly",
                 setInterval: "readonly",
+                setImmediate: "readonly",
                 clearInterval: "readonly",
                 Buffer: "readonly",
                 URL: "readonly",

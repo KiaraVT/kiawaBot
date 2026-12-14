@@ -100,6 +100,10 @@ class PublicSiteCheckTestCase(unittest.TestCase):
     def test_valid_tree_passes(self) -> None:
         self.assertEqual(self.failures(), [])
 
+    def test_repository_site_passes(self) -> None:
+        repository_site = Path(__file__).resolve().parent.parent / "site"
+        self.assertEqual(validate_site(repository_site), [])
+
     def test_missing_required_file_fails(self) -> None:
         (self.site / "fonts" / "Cousine-Bold.woff2").unlink()
         self.assertTrue(any("Cousine-Bold.woff2" in item for item in self.failures()))
@@ -186,6 +190,25 @@ class PublicSiteCheckTestCase(unittest.TestCase):
         write_snapshot(self.site, snapshot)
         self.assertTrue(any("speaker" in item for item in self.failures()))
 
+    def test_quote_without_speaker_key_fails(self) -> None:
+        snapshot = valid_snapshot()
+        snapshot["quotes"] = [{"id": 1, "text": "hi"}]
+        write_snapshot(self.site, snapshot)
+        failures = self.failures()
+        self.assertTrue(any("missing fields: speaker" in item for item in failures), failures)
+
+    def test_empty_speaker_fails(self) -> None:
+        snapshot = valid_snapshot()
+        snapshot["quotes"] = [{"id": 1, "text": "hi", "speaker": "   "}]
+        write_snapshot(self.site, snapshot)
+        self.assertTrue(any("speaker must not be empty" in item for item in self.failures()))
+
+    def test_empty_display_name_fails(self) -> None:
+        snapshot = valid_snapshot()
+        snapshot["stats"]["streaks"]["topCurrent"] = [{"rank": 1, "displayName": "", "streak": 2}]
+        write_snapshot(self.site, snapshot)
+        self.assertTrue(any("displayName must not be empty" in item for item in self.failures()))
+
     def test_quote_count_must_be_non_negative_integer(self) -> None:
         snapshot = valid_snapshot()
         snapshot["stats"]["quoteCount"] = -1
@@ -255,6 +278,12 @@ class PublicSiteCheckTestCase(unittest.TestCase):
             VALID_APP + "\nnew RegExp('a');\n", encoding="utf-8"
         )
         self.assertTrue(any("RegExp" in item for item in self.failures()))
+
+    def test_javascript_url_fails(self) -> None:
+        (self.site / "app.js").write_text(
+            VALID_APP + "\nconst href = 'javascript:void(0)';\n", encoding="utf-8"
+        )
+        self.assertTrue(any("javascript:" in item for item in self.failures()))
 
     def test_inline_event_handler_fails(self) -> None:
         index = VALID_INDEX.replace("<body>", '<body onload="boot()">')
