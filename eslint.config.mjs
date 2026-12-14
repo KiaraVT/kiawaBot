@@ -6,6 +6,7 @@ export default [
             globals: {
                 console: "readonly",
                 process: "readonly",
+                document: "readonly",
                 setTimeout: "readonly",
                 clearTimeout: "readonly",
                 setInterval: "readonly",
