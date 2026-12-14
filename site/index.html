@@ -26,6 +26,9 @@
             </nav>
         </header>
         <main id="main">
+            <noscript>
+                <p class="status">This archive needs JavaScript to load its snapshot.</p>
+            </noscript>
             <section class="intro" aria-labelledby="site-title">
                 <p class="eyebrow">Community archive</p>
                 <h1 id="site-title">The things chat said, and who kept coming back.</h1>
@@ -48,9 +51,18 @@
                         spellcheck="false"
                         placeholder="Type to filter"
                     >
-                    <p id="result-count" class="utility" aria-live="polite"></p>
                 </div>
-                <ol id="quote-list" class="quote-list"></ol>
+                <div class="status-row">
+                    <p
+                        id="result-count"
+                        class="utility"
+                        aria-live="polite"
+                        aria-atomic="true"
+                    ></p>
+                    <button id="retry" class="retry" type="button" hidden>Retry</button>
+                </div>
+                <p id="load-status" class="status" role="alert" hidden></p>
+                <ol id="quote-list" class="quote-list" role="list"></ol>
                 <p id="quote-empty" class="empty" hidden>No quotes published yet.</p>
             </section>
             <section id="stats" class="stats" aria-labelledby="stats-title">
@@ -60,22 +72,22 @@
                 </div>
                 <dl class="summary">
                     <div>
-                        <dt>Quotes archived</dt>
-                        <dd><span id="quote-count">0</span></dd>
+                        <dt>Quotes in the archive</dt>
+                        <dd><span id="quote-count"></span></dd>
                     </div>
                     <div>
                         <dt>Viewers with a streak</dt>
-                        <dd><span id="viewer-count">0</span></dd>
+                        <dd><span id="viewer-count"></span></dd>
                     </div>
                 </dl>
                 <div class="boards">
                     <div>
                         <h3 id="current-title">Longest current streaks</h3>
-                        <ol id="current-list" class="board" aria-labelledby="current-title"></ol>
+                        <ol id="current-list" class="board" role="list" aria-labelledby="current-title"></ol>
                     </div>
                     <div>
                         <h3 id="best-title">Longest recorded streaks</h3>
-                        <ol id="best-list" class="board" aria-labelledby="best-title"></ol>
+                        <ol id="best-list" class="board" role="list" aria-labelledby="best-title"></ol>
                     </div>
                 </div>
             </section>

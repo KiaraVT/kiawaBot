@@ -50,6 +50,7 @@ ALLOWED_SITE_FILES = frozenset(REQUIRED_FILES)
 
 ASCII_FILES = ("index.html", "styles.css", "app.js", "favicon.svg", *FONT_FILES[3:])
 FORBIDDEN_CLIENT_TOKENS = ("innerHTML", "new RegExp", "javascript:")
+REQUIRED_LIST_IDS = ("quote-list", "current-list", "best-list")
 
 ALLOWED_SNAPSHOT_FIELDS = {
     key: frozenset(value) for key, value in SCHEMA["fields"].items()
@@ -242,6 +243,25 @@ def check_client_script(site: Path, failures: list[str]) -> None:
             failures.append(f"app.js must not use {token}")
 
 
+def has_id_attribute(markup: str, tag: str, element_id: str, attribute: str) -> bool:
+    """Return whether the tag carrying this id also carries the attribute."""
+    pattern = re.compile(
+        rf"<{tag}(?=[^>]*\bid=\"{element_id}\")(?=[^>]*\b{attribute})[^>]*>"
+    )
+    return pattern.search(markup) is not None
+
+
+def check_heading_order(markup: str, failures: list[str]) -> None:
+    positions = []
+    for level in (1, 2, 3):
+        match = re.search(rf"<h{level}\b", markup)
+        positions.append(match.start() if match else -1)
+    if len(re.findall(r"<h1\b", markup)) != 1:
+        failures.append("index.html must carry exactly one h1")
+    if -1 in positions or positions != sorted(positions):
+        failures.append("index.html headings must run h1, h2, then h3")
+
+
 def check_markup(site: Path, failures: list[str]) -> None:
     path = site / "index.html"
     if not path.is_file():
@@ -267,6 +287,20 @@ def check_markup(site: Path, failures: list[str]) -> None:
             failures.append(f"asset reference must be relative: {reference}")
     if "app.js" not in references:
         failures.append("index.html must reference app.js as the client script")
+    if "<noscript>" not in markup:
+        failures.append("index.html must carry a noscript notice")
+    if not re.search(r'<label[^>]*\bfor="query"', markup):
+        failures.append('index.html must label the query input with for="query"')
+    if not has_id_attribute(markup, "p", "result-count", 'aria-live="polite"'):
+        failures.append('index.html result count must declare aria-live="polite"')
+    if not has_id_attribute(markup, "p", "result-count", 'aria-atomic="true"'):
+        failures.append('index.html result count must declare aria-atomic="true"')
+    if not has_id_attribute(markup, "p", "load-status", 'role="alert"'):
+        failures.append('index.html load status must declare role="alert"')
+    for element_id in REQUIRED_LIST_IDS:
+        if not has_id_attribute(markup, "ol", element_id, 'role="list"'):
+            failures.append(f'#{element_id} must keep list semantics with role="list"')
+    check_heading_order(markup, failures)
 
 
 def validate_site(site: Path) -> list[str]:

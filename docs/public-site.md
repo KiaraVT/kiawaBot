@@ -19,6 +19,11 @@ The snapshot publishes only quote ids, quote text, quote speakers, a quote total
 viewer count, and two streak boards of up to ten rows each. Twitch user ids, quote categories,
 timestamps, timezone, and stream session state stay private.
 
+The page renders text only, wraps long tokens, and keeps list semantics. A failed load shows a
+fixed message with a retry control, and a `noscript` notice covers blocked scripts. The
+snapshot may hold up to 500 quotes, so the search row labels a truncated list as the newest
+entries of the archive total.
+
 ## Export
 
 Run `npm run export:public` on the trusted bot host. The export reads `data/quotes.json` and

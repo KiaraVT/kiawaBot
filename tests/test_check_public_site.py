@@ -29,7 +29,22 @@ VALID_INDEX = """<!DOCTYPE html>
         <script type="module" src="app.js"></script>
     </head>
     <body>
-        <main><h1 id="title">site</h1></main>
+        <main>
+            <noscript>
+                <p>This archive needs JavaScript.</p>
+            </noscript>
+            <h1 id="title">site</h1>
+            <p id="load-status" role="alert" hidden></p>
+            <label for="query">Search</label>
+            <input id="query">
+            <p id="result-count" aria-live="polite" aria-atomic="true"></p>
+            <ol id="quote-list" role="list"></ol>
+            <h2>Quotes</h2>
+            <h3>Current</h3>
+            <ol id="current-list" role="list"></ol>
+            <h3>Best</h3>
+            <ol id="best-list" role="list"></ol>
+        </main>
     </body>
 </html>
 """
@@ -378,6 +393,59 @@ class PublicSiteCheckTestCase(unittest.TestCase):
         )
         (self.site / "index.html").write_text(index, encoding="utf-8")
         self.assertTrue(any("inline script" in item for item in self.failures()))
+
+    def test_missing_noscript_fails(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace("<noscript>", "<x>").replace("</noscript>", "</x>"),
+            encoding="utf-8",
+        )
+        self.assertTrue(any("noscript" in item for item in self.failures()))
+
+    def test_unlabelled_query_input_fails(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace('<label for="query">Search</label>', "<label>Search</label>"),
+            encoding="utf-8",
+        )
+        self.assertTrue(any('for="query"' in item for item in self.failures()))
+
+    def test_result_count_must_be_a_polite_atomic_live_region(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace(' aria-live="polite"', ""), encoding="utf-8"
+        )
+        self.assertTrue(any("aria-live" in item for item in self.failures()))
+
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace(' aria-atomic="true"', ""), encoding="utf-8"
+        )
+        self.assertTrue(any("aria-atomic" in item for item in self.failures()))
+
+    def test_load_status_must_be_an_alert(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace(' role="alert"', ""), encoding="utf-8"
+        )
+        self.assertTrue(any("role=\"alert\"" in item for item in self.failures()))
+
+    def test_list_without_role_fails(self) -> None:
+        for element_id in ("quote-list", "current-list", "best-list"):
+            with self.subTest(element_id=element_id):
+                markup = VALID_INDEX.replace(f'id="{element_id}" role="list"', f'id="{element_id}"')
+                (self.site / "index.html").write_text(markup, encoding="utf-8")
+                self.assertTrue(any(element_id in item for item in self.failures()))
+
+    def test_heading_order_must_ascend(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace("<h2>Quotes</h2>", "<h3>Quotes</h3>").replace(
+                "<h3>Current</h3>", "<h2>Current</h2>"
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(any("headings" in item for item in self.failures()))
+
+    def test_two_h1_elements_fail(self) -> None:
+        (self.site / "index.html").write_text(
+            VALID_INDEX.replace("<h2>Quotes</h2>", "<h1>Quotes</h1>"), encoding="utf-8"
+        )
+        self.assertTrue(any("exactly one h1" in item for item in self.failures()))
 
     def test_non_ascii_index_fails(self) -> None:
         index = VALID_INDEX.replace("site", "s\u00eftte")
