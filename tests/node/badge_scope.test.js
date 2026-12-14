@@ -291,17 +291,21 @@ test("default fetchers receive the broadcaster ID", async () => {
     }
 });
 
-test("badge fetch wrappers request their own endpoints", async () => {
+test("badge fetch wrappers request their own endpoints and unwrap the response", async () => {
     resetBadgeCache();
     setBadgeFetchDefaults();
     const requests = [];
     setBadgeApiGetRequest(async (method, parameters) => {
         requests.push([method, parameters]);
+        if (method === "chat/badges") {
+            return { data: [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }] };
+        }
         return { data: [] };
     });
 
     try {
-        await getBadgeVersion("subscriber", "1", { now: () => 1000 });
+        const version = await getBadgeVersion("subscriber", "1", { now: () => 1000 });
+        assert.equal(version.image_url_4x, CHANNEL_IMAGE);
     } finally {
         setBadgeApiGetRequest();
         resetBadgeCache();
@@ -312,3 +316,36 @@ test("badge fetch wrappers request their own endpoints", async () => {
         ["chat/badges/global", undefined]
     ]);
 });
+
+test("a rejected wrapper request leaves no cached scope", async () => {
+    resetBadgeCache();
+    setBadgeFetchDefaults();
+    const clock = createClock();
+    let failing = true;
+    let channelCalls = 0;
+    setBadgeApiGetRequest(async (method) => {
+        channelCalls += 1;
+        if (failing) {
+            throw new Error("network down");
+        }
+        if (method === "chat/badges") {
+            return { data: [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }] };
+        }
+        return { data: [] };
+    });
+
+    try {
+        assert.equal(await getBadgeVersion("subscriber", "1", { now: clock.now }), undefined);
+
+        failing = false;
+        assert.equal(await getBadgeVersion("subscriber", "1", { now: clock.now }), undefined);
+        assert.equal(channelCalls, 1);
+
+        clock.advance(BADGE_RETRY_MIN_INTERVAL_MS);
+        assert.equal((await getBadgeVersion("subscriber", "1", { now: clock.now })).image_url_4x, CHANNEL_IMAGE);
+    } finally {
+        setBadgeApiGetRequest();
+        resetBadgeCache();
+    }
+});
+
