@@ -857,14 +857,17 @@ test("a chat message reaches a rendered overlay page", async () => {
     resetBadgeCache();
     setBadgeFetchDefaults({ channel: async () => [], global: async () => [] });
 
+    // The page builds this itself from location and the dashboard port.
+    const requestedUrls = [];
     const page = await readFile(CHATWIDGET_PATH, "utf8");
     const dom = new JSDOM(page, {
         runScripts: "dangerously",
         url: `http://127.0.0.1:${overlayPort}/chatwidget`,
         beforeParse(window) {
-            // The page hardcodes port 8080, so point its socket at this test's server.
+            // Keep what the page asked for, then point the socket at this test's server.
             window.WebSocket = class extends WebSocket {
-                constructor() {
+                constructor(url) {
+                    requestedUrls.push(String(url));
                     super(`ws://127.0.0.1:${overlayPort}`);
                 }
             };
@@ -874,6 +877,11 @@ test("a chat message reaches a rendered overlay page", async () => {
 
     try {
         await waitForClientCount(1);
+        assert.equal(
+            new URL(requestedUrls[0]).origin,
+            "ws://127.0.0.1:8080",
+            "the page connects to its own host on the dashboard port"
+        );
         await messageHandler({
             chatter_user_id: "synthetic-chatter",
             chatter_user_name: "synthetic-chatter",
