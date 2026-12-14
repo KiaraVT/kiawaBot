@@ -31,6 +31,7 @@
     "start": "node --env-file-if-exists .env start.js",
     "start:docker": "node start.js",
     "webserver": "node webserver/server.js",
+    "export:public": "node scripts/export_public_site.mjs",
     "webserver:dev": "nodemon webserver/server.js",
     "docker:build": "docker build -t kiara-bot .",
     "docker:run": "docker run -d --name kiara-bot --network host --env-file .env -v ./data:/app/data kiara-bot",

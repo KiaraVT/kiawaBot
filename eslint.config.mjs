@@ -6,9 +6,12 @@ export default [
             globals: {
                 console: "readonly",
                 process: "readonly",
+                document: "readonly",
                 setTimeout: "readonly",
                 clearTimeout: "readonly",
                 setInterval: "readonly",
+                setImmediate: "readonly",
+                structuredClone: "readonly",
                 clearInterval: "readonly",
                 Buffer: "readonly",
                 URL: "readonly",

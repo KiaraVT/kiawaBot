@@ -112,6 +112,14 @@ The web server (`http://127.0.0.1:8081`) exposes the following endpoints:
 | `/api/quotes` | `GET` | JSON | Programmatic access to quote records (`quotes.json`). |
 | `/api/commands` | `GET` | JSON | Programmatic access to custom command list (`command_List.json`). |
 
+## Public Site
+
+`site/` publishes quote text, quote speakers, a quote total, and attendance streak boards as a static GitHub Pages site at `https://kiaravt.github.io/kiawaBot/`. The page is a reviewed committed snapshot and never reads bot state at runtime.
+
+`npm run export:public` builds the snapshot from `data/quotes.json` and `data/streaks.json`. `scripts/check_public_site.py` enforces the published file and field boundary. Twitch user ids, quote categories, timestamps, and session state stay private.
+
+Publish with the export command, then run `npm run lint` and `python scripts/check_public_site.py`, review the snapshot, and merge. `.github/workflows/pages.yml` validates and deploys `site/` after the merge. `docs/public-site.md` holds the full procedure, rollback, and removal steps.
+
 ---
 
 ## OBS Studio Overlay Setup

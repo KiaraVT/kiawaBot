@@ -374,5 +374,98 @@ class WorkflowContractsTestCase(unittest.TestCase):
         )
 
 
+PAGES_WORKFLOW = "pages.yml"
+PINNED_ACTION_PATTERN = re.compile(r"@[0-9a-f]{40}$")
+
+
+def extract_permissions_block(content: str) -> dict[str, str]:
+    """Return the workflow level permissions mapping."""
+    permissions: dict[str, str] = {}
+    in_block = False
+    for line in content.splitlines():
+        if line == "permissions:":
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if line and not line.startswith(" "):
+            break
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        permissions[key.strip()] = value.strip()
+    return permissions
+
+
+class PagesWorkflowContractsTestCase(unittest.TestCase):
+    """Verify the Pages deploy workflow keeps validation and deploy separate."""
+
+    def setUp(self) -> None:
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.workflow_file = self.repo_root / ".github" / "workflows" / PAGES_WORKFLOW
+        self.content = self.workflow_file.read_text(encoding="utf-8")
+        self.jobs = extract_workflow_jobs(self.content)
+
+    def test_workflow_exists_with_validate_and_deploy_jobs(self) -> None:
+        self.assertTrue(self.workflow_file.exists())
+        self.assertIn("validate", self.jobs)
+        self.assertIn("deploy", self.jobs)
+
+    def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
+        uses_lines = [
+            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
+        ]
+        self.assertTrue(uses_lines)
+        for line in uses_lines:
+            self.assertRegex(line, PINNED_ACTION_PATTERN)
+
+    def test_checkout_disables_persisted_credentials(self) -> None:
+        self.assertIn("persist-credentials: false", self.content)
+
+    def test_workflow_level_permissions_are_read_only(self) -> None:
+        permissions = extract_permissions_block(self.content)
+        self.assertIn("contents", permissions)
+        for name, value in permissions.items():
+            self.assertEqual(value, "read", f"{name} must be a read scope")
+
+    def test_permission_parser_accepts_an_added_read_scope(self) -> None:
+        mutated = self.content.replace(
+            "permissions:\n  contents: read",
+            "permissions:\n  contents: read\n  packages: read",
+            1,
+        )
+        self.assertEqual(
+            extract_permissions_block(mutated), {"contents": "read", "packages": "read"}
+        )
+
+    def test_validate_job_holds_no_deploy_permission(self) -> None:
+        validate = self.jobs["validate"]
+        self.assertIn("contents: read", validate)
+        self.assertNotIn("pages: write", validate)
+        self.assertNotIn("id-token: write", validate)
+
+    def test_validate_runs_the_artifact_checks(self) -> None:
+        validate = self.jobs["validate"]
+        self.assertIn("python scripts/check_public_site.py", validate)
+        self.assertIn("npm run lint", validate)
+        self.assertIn("upload-pages-artifact", validate)
+
+    def test_deploy_job_requires_validation_and_holds_deploy_permissions(self) -> None:
+        deploy = self.jobs["deploy"]
+        self.assertIn("needs: validate", deploy)
+        self.assertIn("pages: write", deploy)
+        self.assertIn("id-token: write", deploy)
+        self.assertIn("name: github-pages", deploy)
+
+    def test_concurrency_serializes_pages_deploys(self) -> None:
+        self.assertIn("group: pages", self.content)
+        self.assertIn("cancel-in-progress: false", self.content)
+
+    def test_trigger_is_limited_to_site_changes_and_manual_runs(self) -> None:
+        self.assertIn("workflow_dispatch", self.content)
+        self.assertIn("- 'site/**'", self.content)
+
+
 if __name__ == "__main__":
     unittest.main()

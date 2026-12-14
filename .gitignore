@@ -145,6 +145,9 @@ dist
 
 # Data directory - runtime data, not committed
 data/
+# The published snapshot is an artifact, so keep it tracked despite data/.
+!site/data/
+!site/data/public.json
 
 # Auth data
 auth-data.json
