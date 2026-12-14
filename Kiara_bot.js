@@ -598,6 +598,7 @@ export {
     getBadgeVersion,
     resetBadgeCache,
     setBadgeFetchDefaults,
+    setBadgeApiGetRequest,
     BADGE_CACHE_TTL_MS,
     BADGE_RETRY_MIN_INTERVAL_MS,
     websockets
@@ -724,9 +725,20 @@ function addTwitchBadges(target, source) {
     }
 }
 
+// Test-only indirection so the real wrappers can run against a stubbed HTTP call.
+let badgeApiGetRequest = apiGetRequest;
+
+/**
+ * Replace the badge HTTP call.
+ * @param {Function} [requestFn] - Replacement for `apiGetRequest`. Omit to restore the real call.
+ */
+function setBadgeApiGetRequest(requestFn) {
+    badgeApiGetRequest = requestFn || apiGetRequest;
+}
+
 function getChannelBadges(broadcasterID) {
     return new Promise((resolve, reject) => {
-        apiGetRequest("chat/badges", { broadcaster_id: broadcasterID })
+        badgeApiGetRequest("chat/badges", { broadcaster_id: broadcasterID })
             .then(data => resolve(data.data))
             .catch(error => reject(error))
     });
@@ -734,7 +746,7 @@ function getChannelBadges(broadcasterID) {
 
 function getGlobalBadges() {
     return new Promise((resolve, reject) => {
-        apiGetRequest("chat/badges/global")
+        badgeApiGetRequest("chat/badges/global")
             .then(data => resolve(data.data))
             .catch(error => reject(error))
     });

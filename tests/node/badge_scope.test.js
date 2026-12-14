@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { getBadgeVersion, resetBadgeCache, setBadgeFetchDefaults, BADGE_CACHE_TTL_MS, BADGE_RETRY_MIN_INTERVAL_MS } from "../../Kiara_bot.js";
+const BROADCASTER_ID = "synthetic-broadcaster-id";
+process.env.BROADCASTER_ID = BROADCASTER_ID;
+
+const {
+    getBadgeVersion,
+    resetBadgeCache,
+    setBadgeFetchDefaults,
+    setBadgeApiGetRequest,
+    BADGE_CACHE_TTL_MS,
+    BADGE_RETRY_MIN_INTERVAL_MS
+} = await import("../../Kiara_bot.js");
 
 const CHANNEL_IMAGE = "https://example.test/channel-badge.png";
 const GLOBAL_IMAGE = "https://example.test/global-badge.png";
@@ -255,12 +265,12 @@ test("default fetchers receive the broadcaster ID", async () => {
     resetBadgeCache();
     const calls = [];
     setBadgeFetchDefaults({
-        async channel(broadcasterId) {
-            calls.push(["channel", broadcasterId]);
+        async channel(...args) {
+            calls.push(["channel", ...args]);
             return [{ set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_IMAGE }] }];
         },
-        async global() {
-            calls.push(["global"]);
+        async global(...args) {
+            calls.push(["global", ...args]);
             return [];
         }
     });
@@ -269,9 +279,36 @@ test("default fetchers receive the broadcaster ID", async () => {
         const version = await getBadgeVersion("subscriber", "1", { now: () => 1000 });
 
         assert.equal(version.image_url_4x, CHANNEL_IMAGE);
-        assert.deepEqual(calls, [["channel", process.env.BROADCASTER_ID], ["global"]]);
+        const channelCall = calls.find((call) => call[0] === "channel");
+        const globalCall = calls.find((call) => call[0] === "global");
+        assert.ok(channelCall, "the channel fetcher must run");
+        assert.ok(globalCall, "the global fetcher must run");
+        assert.equal(channelCall[1], BROADCASTER_ID);
+        assert.equal(typeof channelCall[1], "string");
     } finally {
         setBadgeFetchDefaults();
         resetBadgeCache();
     }
+});
+
+test("badge fetch wrappers request their own endpoints", async () => {
+    resetBadgeCache();
+    setBadgeFetchDefaults();
+    const requests = [];
+    setBadgeApiGetRequest(async (method, parameters) => {
+        requests.push([method, parameters]);
+        return { data: [] };
+    });
+
+    try {
+        await getBadgeVersion("subscriber", "1", { now: () => 1000 });
+    } finally {
+        setBadgeApiGetRequest();
+        resetBadgeCache();
+    }
+
+    assert.deepEqual(requests, [
+        ["chat/badges", { broadcaster_id: BROADCASTER_ID }],
+        ["chat/badges/global", undefined]
+    ]);
 });
