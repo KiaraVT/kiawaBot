@@ -1029,6 +1029,13 @@ test("a channel badge tier outranks a colliding global badge in the overlay", as
             CHANNEL_BADGE_IMAGE,
             "the channel tier wins over the colliding global tier"
         );
+        const header = page.document.querySelector(".chat-message-header");
+        assert.equal(header.firstElementChild, badge, "the badge opens the header");
+        assert.equal(
+            header.lastElementChild,
+            header.querySelector(".chat-message-username"),
+            "the username closes the header after the badge"
+        );
     } finally {
         setBadgeFetchDefaults();
         resetBadgeCache();
@@ -1036,27 +1043,57 @@ test("a channel badge tier outranks a colliding global badge in the overlay", as
     }
 });
 
-test("resolved badges render in the tag order Twitch sends", async () => {
+test("badges keep the tag order through the handler", async () => {
     const firstImage = "https://example.test/first-badge.png";
     const secondImage = "https://example.test/second-badge.png";
+    resetBadgeCache();
+    setBadgeFetchDefaults({
+        channel: async () => [
+            { set_id: "subscriber", versions: [{ id: "1", image_url_4x: firstImage }] },
+            { set_id: "premium", versions: [{ id: "2", image_url_4x: secondImage }] }
+        ],
+        global: async () => []
+    });
     const page = await openOverlayPage();
     try {
-        renderMessage(page.dom.window, {
-            badges: [{ image_url_4x: firstImage }, { image_url_4x: secondImage }]
-        });
+        await messageHandler({
+            chatter_user_id: "order-chatter",
+            chatter_user_name: "order-chatter",
+            chatter_user_login: "kiawa_bot",
+            color: null,
+            message_id: "order-message",
+            message: { text: "order", fragments: [{ type: "text", text: "order" }] },
+            badges: [
+                { set_id: "subscriber", id: "1" },
+                { set_id: "premium", id: "2" }
+            ]
+        }, { notify: async () => {} });
 
-        const badges = [...page.document.querySelectorAll(".chat-message-header .badges")];
+        await waitFor(
+            () => page.document.querySelectorAll(".chat-message-header .badges").length === 2,
+            "both badges to render"
+        );
+        const header = page.document.querySelector(".chat-message-header");
+        const badges = [...header.querySelectorAll(".badges")];
         assert.deepEqual(
             badges.map((badge) => badge.getAttribute("src")),
             [firstImage, secondImage],
-            "badges keep the order of the tag list"
+            "the resolver keeps the order of the tag list"
         );
         assert.deepEqual(
             badges.map((badge) => badge.getAttribute("alt")),
             ["", ""],
             "badge images stay out of the text alternative"
         );
+        assert.equal(header.firstElementChild, badges[0], "the first tag renders first");
+        assert.equal(
+            header.lastElementChild,
+            header.querySelector(".chat-message-username"),
+            "the username follows both badges"
+        );
     } finally {
+        setBadgeFetchDefaults();
+        resetBadgeCache();
         await closeOverlayPage(page);
     }
 });
@@ -1114,12 +1151,20 @@ test("a gigantified emote redeem enlarges the rendered emote", async () => {
 test("unicode text renders unchanged and markup stays escaped", async () => {
     const page = await openOverlayPage();
     try {
-        renderMessage(page.dom.window, { text: "kauai 🌺 <3" });
+        renderMessage(page.dom.window, { text: "kauai 🌺 <b>cut" });
 
         const body = page.document.querySelector(".chat-message-body");
-        assert.equal(body.textContent, "kauai 🌺 <3", "the unicode emoji survives rendering");
-        assert.equal(body.innerHTML, "kauai 🌺 &lt;3", "the angle bracket stays escaped");
-        assert.equal(body.querySelectorAll("img").length, 0, "plain unicode is not turned into images");
+        assert.equal(body.textContent, "kauai 🌺 <b>cut", "the unicode emoji survives rendering");
+        assert.equal(
+            body.innerHTML,
+            "kauai 🌺 &lt;b&gt;cut",
+            "the angle brackets stay escaped"
+        );
+        assert.equal(
+            body.querySelectorAll("b").length,
+            0,
+            "the parsed message holds no live element"
+        );
     } finally {
         await closeOverlayPage(page);
     }
