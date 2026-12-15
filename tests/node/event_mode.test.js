@@ -166,8 +166,11 @@ test("Kiara_bot isolates event mode state and enforces broadcaster control", asy
             handleTimedCommandsInterval,
             messageHandler,
             processDuelQueue,
-            resolveEventModePath
+            resolveEventModePath,
+            setStreamLive
         } = kiaraBot;
+
+        setStreamLive(true);
 
         assert.equal(eventModeState.isEnabled(), true, "The configured state path must be loaded");
         assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")), { enabled: true });

@@ -8,7 +8,7 @@ import jsonfile from "jsonfile";
 import { DEFAULT_OVERLAY_PORT, DEFAULT_WEB_PORT } from './webserver/ports.js';
 const quote_Path = './data/quotes.json';
 const streak_Path = './data/streaks.json';
-const command_Path = './data/command_List.json';
+const command_Path = resolveCommandPath();
 const isMainModule = Boolean(process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]));
 
 /**
@@ -37,6 +37,32 @@ export function resolveEventModePath() {
     return resolvedPath;
 }
 
+/**
+ * Resolve the command list path.
+ *
+ * @internal Test-only seam for validating the temporary-directory guard.
+ * @returns {string}
+ */
+export function resolveCommandPath() {
+    const defaultPath = './data/command_List.json';
+    const configuredPath = process.env.COMMAND_LIST_PATH;
+    if (!configuredPath) {
+        return defaultPath;
+    }
+    if (process.env.NODE_ENV !== "test") {
+        console.warn("[Command] Ignoring COMMAND_LIST_PATH outside the test environment.");
+        return defaultPath;
+    }
+
+    const resolvedPath = path.resolve(configuredPath);
+    const temporaryRoot = path.resolve(os.tmpdir());
+    const relativePath = path.relative(temporaryRoot, resolvedPath);
+    if (!relativePath || relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+        throw new Error("COMMAND_LIST_PATH must point to a file within the temporary directory during tests");
+    }
+    return resolvedPath;
+}
+
 const eventMode_Path = resolveEventModePath();
 import AuthDataHelper from "./AuthDataHelper.js";
 import IncentiveHelper from "./IncentiveHelper.js";
@@ -48,6 +74,17 @@ import {
     shouldProcessChatCommand
 } from "./EventModeHelper.js";
 import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
+import {
+    TimedMessagesScheduler,
+    MAX_INTERVAL_MINUTES,
+    MIN_INTERVAL_MINUTES,
+    formatTimerList,
+    hasTimerResponse,
+    isTimersEnabled,
+    isValidIntervalMinutes,
+    parseActivityWindowMinutes,
+    selectTimedRecords
+} from "./TimedMessagesHelper.js";
 import { WebSocketServer } from "ws";
 import express from "express"
 import http from "node:http";
@@ -66,7 +103,6 @@ import {
 import {
     parseIsoDateTime,
     getUtcNowIsoString,
-    safeRotateIndex,
     isNewStreamAttendanceSession,
     calculateUserStreakProgression,
     StreamAttendanceSessionTracker,
@@ -74,7 +110,7 @@ import {
     getStreamerUtcOffset,
     getStreamerIsoString,
     setStreamerTimezone,
-    scheduleCompensatedInterval
+    getMonotonicMs
 } from "./timeUtils.js";
 
 export { TWITCH_AUTH_URL, TWITCH_TOKEN_URL, TWITCH_VALIDATE_URL, TWITCH_API_BASE_URL };
@@ -151,7 +187,6 @@ const botName = process.env.BOT_NAME;
 const INCENTIVEPATH = process.env.INCENTIVE_PATH;
 var incentiveAmount;
 var incentiveGoal;
-const timedCommands = ['discord', 'kofi', 'socials2', 'socials1', 'links', 'patreon', 'youtube', 'archives'];
 const scopes = [
     'bits:read',
     'channel:read:subscriptions',
@@ -385,13 +420,14 @@ async function performGracefulExit(options = {}) {
             clearIntervalFn(validationTicker);
             validationTicker = null;
         }
-        if (timedCommandsInterval) {
-            if (typeof timedCommandsInterval.clear === 'function') {
-                timedCommandsInterval.clear();
-            } else {
-                clearInterval(timedCommandsInterval);
-            }
-            timedCommandsInterval = null;
+        timedMessagesScheduler.stop();
+        if (livePollTimer) {
+            clearInterval(livePollTimer);
+            livePollTimer = null;
+        }
+        if (streamInfo) {
+            clearTimeout(streamInfo);
+            streamInfo = null;
         }
         authData.saveDataImmediate();
 
@@ -587,6 +623,8 @@ export {
     updateStreaks,
     streamAttendanceTracker,
     handleTimedCommandsInterval,
+    handleTimerCommand,
+    timedMessagesScheduler,
     handleChatMessage,
     eventModeState,
     messageHandler
@@ -938,13 +976,28 @@ function serverBoop(user_id, duration, reason) {
     });
 }
 
+let postMessageOverride = null;
+
 function postMessage(user_id, message) {
+    if (postMessageOverride) {
+        return postMessageOverride(user_id, message);
+    }
     return apiPostRequestBot('chat/messages', { broadcaster_id: broadcasterID, sender_id: user_id, message: message })
         .then(data => ({ ok: true, data }))
         .catch(error => {
             console.error('[Bot] Failed to send chat message:', formatAxiosError(error));
             return { ok: false, error: formatAxiosError(error) };
         });
+}
+
+/**
+ * Replace the outbound chat send, so tests can observe chat text without the API.
+ *
+ * @param {((user_id: string, message: string) => unknown) | null} handler
+ * @returns {void}
+ */
+export function setPostMessageOverride(handler) {
+    postMessageOverride = handler;
 }
 
 //handle changes to the status of the auth-data file
@@ -1968,6 +2021,7 @@ function updateStreaks(userID, userName, sayItOutLoud = false) {
 }
 
 tesManager.queueSubscription('stream.online', subCondition, event => {
+    setStreamLive(true);
     try {
         console.info("[Streaks] Stream online detected");
         const streakResult = processStreamStartStreak(streak_Path, event?.started_at, {
@@ -1986,6 +2040,7 @@ tesManager.queueSubscription('stream.online', subCondition, event => {
 });
 
 tesManager.queueSubscription('stream.offline', subCondition, event => {
+    setStreamLive(false);
     let streak_List;
     try {
         streak_List = jsonfile.readFileSync(streak_Path);
@@ -2029,25 +2084,102 @@ tesManager.queueSubscription('channel.chat.message', subCondition2, tags => {
 });
 
 let streamInfo = null;
-if (isMainModule) {
-    streamInfo = setTimeout(() => {
-        getStreamInfo(broadcasterID, 'all', '1')
-            .catch(err => console.error('[StreamInfo] Initial check failed:', formatAxiosError(err)));
-    }, 2000);
+let streamIsLive = false;
+
+/**
+ * Update the in-memory live flag used by the timed message gate.
+ *
+ * @param {boolean} live
+ * @returns {void}
+ */
+export function setStreamLive(live) {
+    streamIsLive = live === true;
 }
 
-async function getStreamInfo(broadcaster_id, type, first) {
-    console.info('[Stream] Updating Stream Start Time');
+/**
+ * @returns {boolean} The cached live status used by the timed message gate.
+ */
+export function isStreamLive() {
+    return streamIsLive;
+}
+
+const LIVE_POLL_INTERVAL_MS = 60 * 1000;
+let livePollTimer = null;
+
+if (isMainModule) {
+    streamInfo = setTimeout(() => {
+        void refreshStreamLive();
+    }, 2000);
+    livePollTimer = setInterval(() => {
+        void pollStreamLive();
+    }, LIVE_POLL_INTERVAL_MS);
+}
+
+/**
+ * Read the live status and store it for the timed message gate.
+ * A failed read clears the flag, because unknown status counts as offline.
+ *
+ * @param {object} [options] Test-only injection seam for the API read.
+ * @param {Function} [options.fetchInfo] Replaces the API read.
+ * @param {boolean} [options.trackStreak=true] Runs the streak bookkeeping.
+ * @param {string} [options.streakPath] Replaces the streak file path.
+ * @returns {Promise<void>}
+ */
+export async function refreshStreamLive(options = {}) {
+    const fetchInfo = options.fetchInfo || getStreamInfo;
+    const trackStreak = options.trackStreak !== false;
     try {
-        const data = await apiGetRequest('streams', { user_id: broadcaster_id, type: type, first: first });
+        const result = await fetchInfo(broadcasterID, 'all', '1', { trackStreak, streakPath: options.streakPath });
+        setStreamLive(result?.online === true);
+    } catch (error) {
+        setStreamLive(false);
+        console.error('[StreamInfo] Live status check failed; timed messages pause until the next check:', formatAxiosError(error));
+    }
+}
+
+/**
+ * One recurring live-status tick.
+ * The poll skips the streak bookkeeping, because `stream.online` already runs it
+ * and a repeat would warn on every tick for an unchanged stream start.
+ *
+ * @param {object} [options] Test-only injection seam for the API read.
+ * @returns {Promise<void>}
+ */
+export async function pollStreamLive(options = {}) {
+    await refreshStreamLive({ ...options, trackStreak: false });
+}
+
+/**
+ * Read the stream info and, unless disabled, record the stream start for streaks.
+ *
+ * @param {string} broadcaster_id
+ * @param {string} type
+ * @param {string} first
+ * @param {object} [options]
+ * @param {boolean} [options.trackStreak=true] Runs the streak bookkeeping.
+ * @param {Function} [options.fetch] Replaces the API read.
+ * @param {string} [options.streakPath] Replaces the streak file path.
+ * @returns {Promise<{online: boolean, data: unknown[]}>}
+ */
+export async function getStreamInfo(broadcaster_id, type, first, options = {}) {
+    const trackStreak = options.trackStreak !== false;
+    const apiGet = options.fetch || apiGetRequest;
+    const streakPath = options.streakPath || streak_Path;
+    if (trackStreak) {
+        console.info('[Stream] Updating Stream Start Time');
+    }
+    try {
+        const data = await apiGet('streams', { user_id: broadcaster_id, type: type, first: first });
         const streamList = data?.data;
         if (!Array.isArray(streamList) || streamList.length === 0 || !streamList[0]) {
-            console.info('[Stream] Stream is offline, will not update streaks');
+            if (trackStreak) {
+                console.info('[Stream] Stream is offline, will not update streaks');
+            }
             return { online: false, data: [] };
         }
         const startedAt = streamList[0]?.started_at;
-        if (startedAt) {
-            const streakResult = processStreamStartStreak(streak_Path, startedAt, {
+        if (trackStreak && startedAt) {
+            const streakResult = processStreamStartStreak(streakPath, startedAt, {
                 readFn: jsonfile.readFileSync,
                 writeFn: writeAtomicSync,
                 onStreakReset: () => {
@@ -2178,6 +2310,8 @@ async function setEventMode(enabled, options = {}) {
     const state = options.state || eventModeState;
     const notify = options.notify || ((message) => postMessage(botID, message));
     const cancelDuels = options.cancelDuels || cancelActiveDuels;
+    const pauseTimers = options.pauseTimers || (() => timedMessagesScheduler.pause());
+    const resumeTimers = options.resumeTimers || (() => timedMessagesScheduler.resume());
     const previousEnabled = state.isEnabled();
 
     try {
@@ -2201,6 +2335,9 @@ async function setEventMode(enabled, options = {}) {
 
     if (enabled) {
         cancelDuels();
+        pauseTimers();
+    } else {
+        resumeTimers();
     }
 
     console.info(`[EventMode] Event mode is ${enabled ? "ON" : "OFF"}`);
@@ -2309,41 +2446,234 @@ async function postCommand(command) {
         console.error("[Command] Failed to post command:", error);
     }
 }
-//these two variables track activity and which timed command we are currently at.
-let activityDetection = false;
-let commandIndex = 0;
+// Chat activity and live status gate the timed message scheduler.
+const activityWindowMs = parseActivityWindowMinutes(process.env.TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES) * 60 * 1000;
+let lastActivityAtMs = 0;
+
+let timedMessagesScheduler = new TimedMessagesScheduler({
+    post: (tag) => postCommand(tag),
+    readRecords: () => jsonfile.readFile(command_Path),
+    isLive: () => streamIsLive,
+    isActivityFresh: () => lastActivityAtMs > 0 && (getMonotonicMs() - lastActivityAtMs) <= activityWindowMs,
+    isEventMode: () => eventModeState.isEnabled(),
+    logger: console
+});
 
 /**
- * Run one timed-command interval tick.
+ * Replace the scheduler. Test-only seam.
+ *
+ * @param {TimedMessagesScheduler} scheduler
+ * @returns {void}
+ */
+export function setTimedMessagesScheduler(scheduler) {
+    timedMessagesScheduler.stop();
+    timedMessagesScheduler = scheduler;
+}
+
+/**
+ * Run one fallback rotation tick.
  *
  * @param {object} options Test-only injection seam for command delivery.
  * @returns {void}
  */
 function handleTimedCommandsInterval(options = {}) {
-    const postCommandFn = options.postCommandFn || postCommand;
-
     // no advertising during an event
     if (eventModeState.isEnabled()) {
         return;
     }
-    if (activityDetection === true) {
-        if (timedCommands.length > 0) {
-            postCommandFn(timedCommands[commandIndex]);
-            commandIndex = safeRotateIndex(commandIndex, timedCommands.length);
-        }
-        activityDetection = false;
+    const postCommandFn = options.postCommandFn || postCommand;
+    timedMessagesScheduler.tickFallback(postCommandFn);
+}
+
+if (isMainModule && isTimersEnabled(process.env.TIMED_MESSAGES_ENABLED)) {
+    timedMessagesScheduler.start().catch((error) => {
+        console.error("[Timers] Could not start the timed message scheduler:", error);
+    });
+}
+
+/**
+ * Handle the broadcaster and moderator timer management commands.
+ *
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{channel: string, ismod: boolean, notify?: Function}} options
+ * @returns {Promise<void>}
+ */
+async function handleTimerCommand(command, args, options = {}) {
+    if (options.ismod !== true) {
+        return;
+    }
+
+    const channel = options.channel;
+    const notify = options.notify || ((chatMessage) => postMessage(botID, chatMessage));
+    if (!isTimersEnabled(process.env.TIMED_MESSAGES_ENABLED)) {
+        await notify(`@${channel} timers are disabled.`);
+        return;
+    }
+
+    if (command === "!timerlist") {
+        await handleTimerList(channel, notify);
+        return;
+    }
+
+    if (command === "!timeradd") {
+        await handleTimerAdd(args, channel, notify);
+        return;
+    }
+
+    if (command === "!timerremove") {
+        await handleTimerRemove(args, channel, notify);
+        return;
     }
 }
 
-const DURATION_20_MINUTES_MS = 20 * 60 * 1000;
-
-//interval for timed chat commands that run automagically if chat activity has been recorded since last run
-let timedCommandsInterval = null;
-if (isMainModule) {
-    timedCommandsInterval = scheduleCompensatedInterval(handleTimedCommandsInterval, DURATION_20_MINUTES_MS);
+/**
+ * @param {string} rawTag
+ * @returns {string}
+ */
+function normalizeTimerTag(rawTag) {
+    return String(rawTag || "").trim().toLowerCase().replace(/^!/, "");
 }
-// post first entry in array to postCommand
-//increment to next array index, if at max loop back to start
+
+/**
+ * Match a command record by tag, ignoring the stored tag casing.
+ *
+ * @param {object} candidate
+ * @param {string} tag Lowercased, trimmed tag without the leading `!`.
+ * @returns {boolean}
+ */
+function findTimerRecord(candidate, tag) {
+    return typeof candidate.Tag === "string" && normalizeTimerTag(candidate.Tag) === tag;
+}
+
+/**
+ * @param {string} channel
+ * @param {Function} notify
+ * @returns {Promise<void>}
+ */
+async function handleTimerList(channel, notify) {
+    let records;
+    try {
+        records = await jsonfile.readFile(command_Path);
+    } catch (error) {
+        console.error("[Timers] Failed to read the command list:", error);
+        await notify(`@${channel} timer update failed, check the bot logs.`);
+        return;
+    }
+
+    const { entries } = selectTimedRecords(Array.isArray(records) ? records : []);
+
+    if (entries.length === 0) {
+        await notify(`@${channel} no timers configured; the built-in rotation is active.`);
+        return;
+    }
+    await notify(`@${channel} timers: ${formatTimerList(entries)}`);
+}
+
+/**
+ * @param {string[]} args
+ * @param {string} channel
+ * @param {Function} notify
+ * @returns {Promise<void>}
+ */
+async function handleTimerAdd(args, channel, notify) {
+    const intervalRange = `${MIN_INTERVAL_MINUTES}-${MAX_INTERVAL_MINUTES}`;
+    if (args.length < 3) {
+        await notify(`@${channel} usage: !timeradd <tag> <${intervalRange}>`);
+        return;
+    }
+
+    const tag = normalizeTimerTag(args[1]);
+    if (!tag) {
+        await notify(`@${channel} usage: !timeradd <tag> <${intervalRange}>`);
+        return;
+    }
+
+    const rawMinutes = String(args[2]).trim();
+    if (!/^\d+$/.test(rawMinutes) || !isValidIntervalMinutes(Number(rawMinutes))) {
+        await notify(`@${channel} interval ${intervalRange}.`);
+        return;
+    }
+    const intervalMinutes = Number(rawMinutes);
+
+    await commandFileLock(async () => {
+        try {
+            const records = await jsonfile.readFile(command_Path);
+            if (!Array.isArray(records)) {
+                throw new TypeError("Command list must be an array");
+            }
+            const record = records.find((candidate) => candidate && findTimerRecord(candidate, tag));
+            if (!record) {
+                await notify(`@${channel} unknown tag !${tag}.`);
+                return;
+            }
+            if (!hasTimerResponse(record)) {
+                await notify(`@${channel} !${tag} has no response.`);
+                return;
+            }
+
+            const wasTimed = record.Timer === "Yes";
+            record.Timer = "Yes";
+            record.IntervalMinutes = intervalMinutes;
+            writeAtomicSync(command_Path, records, { spaces: 2 });
+            timedMessagesScheduler.startEntry(record.Tag, intervalMinutes);
+            await notify(wasTimed
+                ? `@${channel} !${tag} now every ${intervalMinutes} min.`
+                : `@${channel} !${tag}: every ${intervalMinutes} min.`);
+        } catch (error) {
+            console.error("[Timers] Failed to add a timer:", error);
+            await notify(`@${channel} timer update failed, check the bot logs.`);
+        }
+    });
+}
+
+/**
+ * @param {string[]} args
+ * @param {string} channel
+ * @param {Function} notify
+ * @returns {Promise<void>}
+ */
+async function handleTimerRemove(args, channel, notify) {
+    if (args.length < 2) {
+        await notify(`@${channel} usage: !timerremove <tag>`);
+        return;
+    }
+
+    const tag = normalizeTimerTag(args[1]);
+    if (!tag) {
+        await notify(`@${channel} usage: !timerremove <tag>`);
+        return;
+    }
+
+    await commandFileLock(async () => {
+        try {
+            const records = await jsonfile.readFile(command_Path);
+            if (!Array.isArray(records)) {
+                throw new TypeError("Command list must be an array");
+            }
+            const record = records.find((candidate) => candidate && findTimerRecord(candidate, tag));
+            if (!record) {
+                await notify(`@${channel} unknown tag !${tag}.`);
+                return;
+            }
+            if (record.Timer !== "Yes") {
+                await notify(`@${channel} !${tag} not timed.`);
+                return;
+            }
+
+            record.Timer = "No";
+            delete record.IntervalMinutes;
+            writeAtomicSync(command_Path, records, { spaces: 2 });
+            timedMessagesScheduler.stopEntry(record.Tag);
+            const remaining = records.some((candidate) => candidate && candidate !== record && candidate.Timer === "Yes");
+            const suffix = remaining ? "" : " Built-in rotation is active.";
+            await notify(`@${channel} !${tag} off.${suffix}`);
+        } catch (error) {
+            console.error("[Timers] Failed to remove a timer:", error);
+            await notify(`@${channel} timer update failed, check the bot logs.`);
+        }
+    });
+}
 
 
 //message handler
@@ -2361,7 +2691,7 @@ async function messageHandler(tags, options = {}) {
             const channel=tags["chatter_user_name"];
             //determine if chat activity in last ten minutes
             if (tags.chatter_user_login != "kiawa_bot") {
-                activityDetection = true;
+                lastActivityAtMs = getMonotonicMs();
                 updateStreaksSafely(tags.chatter_user_id, channel);
             }
             // resolve badges for this message
@@ -2420,6 +2750,11 @@ async function messageHandler(tags, options = {}) {
             return;
         }
         await setEventMode(command === "!eventon", options);
+        return;
+    }
+
+    if (command === "!timeradd" || command === "!timerremove" || command === "!timerlist") {
+        await handleTimerCommand(command, args, { channel, ismod, notify });
         return;
     }
 
@@ -2788,7 +3123,11 @@ async function messageHandler(tags, options = {}) {
                 } catch (err) {
                     console.error("[Streaks] Failed to persist updated timezone to streaks file:", err.message);
                 }
+                const rearmed = timedMessagesScheduler.reanchorWallSlots();
                 postMessage(botID, `Streamer timezone updated. Current offset: ${getStreamerUtcOffset()} (${getStreamerIsoString()}).`);
+                if (rearmed > 0) {
+                    console.info(`[Timers] Re-anchored ${rearmed} pending timer slot(s) to the new timezone.`);
+                }
             } else {
                 postMessage(botID, `Invalid timezone or offset "${rawZone}". Please provide a valid IANA zone or UTC offset.`);
             }

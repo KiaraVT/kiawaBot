@@ -79,6 +79,9 @@ KiaraBot supports built-in and user-defined chat commands:
 | `!updateincentive` | `<command> <goal>` | Mods / Streamer | Configures the incentive trigger command name and target amount. |
 | `!eventon` | None | Broadcaster | Enables event mode for charity and Colo events. |
 | `!eventoff` | None | Broadcaster | Disables event mode. |
+| `!timeradd` | `<tag> <minutes>` | Broadcaster / Mods | Marks an existing command as timed and sets its interval. |
+| `!timerremove` | `<tag>` | Broadcaster / Mods | Removes a command from the timer list. |
+| `!timerlist` | None | Broadcaster / Mods | Lists timed commands and their intervals. |
 
 ---
 
@@ -89,11 +92,28 @@ Event mode provides a quieter chat experience during charity and Colo events. On
 While event mode is enabled:
 
 - Duel commands are blocked, queued duels are cleared, and pending duel timers are cancelled.
-- Timed advertising commands are suspended.
+- Timed messages pause and their timers are cleared. Timer management commands stay blocked until event mode ends.
 - Custom commands and unrelated chat commands are blocked.
 - Quote, timezone, shoutout, quote-management, command-management, and incentive-management commands remain available.
 
 The bot persists the mode in `data/eventMode.json` and restores it after a restart. A failed state write leaves the previous mode unchanged and reports the failure in chat.
+
+---
+
+## Timed Messages
+
+Timed messages repeat an existing command on its own interval. The broadcaster and moderators mark a command with `!timeradd <tag> <minutes>`, so the command response already lives in `data/command_List.json`.
+
+- A timed record carries `Timer: Yes` and a whole-minute `IntervalMinutes` from 1 to 1440. `!timerremove <tag>` clears both, and `!timerlist` shows the current set. Tag matching ignores letter case.
+- Intervals below 60 minutes count elapsed time. Intervals of 60 minutes or more keep their local wall-clock slot for the broadcaster timezone, so a daily post stays on its local hour across daylight saving changes. The local label wins over the elapsed count, so a fall-back transition posts the repeated hour once and a spring-forward transition posts the shifted hour once. `!settimezone` moves pending slots to the new zone, including while event mode holds the timers. An unusable timezone logs one warning and falls back to elapsed time.
+- The first post of an entry waits one full interval plus a random delay of up to 60 seconds. Posts are spaced at least 20 seconds apart, and at most 20 wait in the gap queue.
+- A stall longer than one interval skips the missed slots and posts once at the next future slot instead of replaying the backlog.
+- A post runs only while a non-bot chatter sent a message inside the activity window and the stream is live. The bot checks live status every 60 seconds and on stream events, and an unknown status counts as offline. Only stream events and the startup check record stream start streaks, so the minute poll leaves the streak file alone. A blocked post retries every 30 seconds at most three times, then waits for the next interval.
+- Event mode clears every timer and resumes fresh intervals when the event ends. Wall-anchored entries resume on their stored slot instead, so a daily post keeps its hour.
+- When no usable timed record exists, the bot falls back to the previous built-in rotation of `discord`, `kofi`, `socials2`, `socials1`, `links`, `patreon`, `youtube`, and `archives` every 20 minutes with the same gates.
+- Unusable records are skipped with a bot log warning. The first record wins for a duplicated tag.
+
+Set `TIMED_MESSAGES_ENABLED=false` to keep the bot running without timed posts. `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` changes the activity window from 1 to 1440 and defaults to 10. An invalid or out-of-range window logs a warning and uses the default. Both variables appear in the environment table below.
 
 ---
 
@@ -201,6 +221,8 @@ The page also honors `prefers-reduced-motion: reduce` and zeroes both durations 
    | `BROADCASTER_ID` | Twitch channel user ID |
    | `WEB_PORT` | Port for the dashboard server (default: `8081`). Also allowlisted for overlay upgrades. |
 | `OVERLAY_ALLOWED_ORIGINS` | Comma separated Origin allowlist for the overlay WebSocket server. Replaces the default loopback dashboard origins and local file sources. `*` disables the check and accepts every origin, and an empty value rejects every browser page. |
+   | `TIMED_MESSAGES_ENABLED` | Set to `false` to keep the bot running without timed chat messages. Any other value leaves them on. |
+   | `TIMED_MESSAGES_ACTIVITY_WINDOW_MINUTES` | Minutes a non-bot chat message keeps timed messages eligible, from 1 to 1440. Defaults to `10`. |
    | `NODE_ENV` | Runtime environment (`production` or `development`) |
 
 ---
