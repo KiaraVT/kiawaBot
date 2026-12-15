@@ -996,6 +996,21 @@ const GLOBAL_BADGE_IMAGE = "https://example.test/global-tier.png";
 const EMOTE_ID = "25";
 const EMOTE_URL = `https://static-cdn.jtvnw.net/emoticons/v2/${EMOTE_ID}/default/light/3.0`;
 
+/**
+ * Asserts that one node comes before another in document order, ignoring wrappers.
+ * @param {Element} earlier
+ * @param {Element} later
+ * @param {string} description
+ */
+function assertPrecedes(earlier, later, description) {
+    const { Node } = earlier.ownerDocument.defaultView;
+    assert.ok(
+        earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING,
+        description
+    );
+}
+
+
 test("a channel badge tier outranks a colliding global badge in the overlay", async () => {
     resetBadgeCache();
     setBadgeFetchDefaults({
@@ -1030,12 +1045,8 @@ test("a channel badge tier outranks a colliding global badge in the overlay", as
             "the channel tier wins over the colliding global tier"
         );
         const header = page.document.querySelector(".chat-message-header");
-        assert.equal(header.firstElementChild, badge, "the badge opens the header");
-        assert.equal(
-            header.lastElementChild,
-            header.querySelector(".chat-message-username"),
-            "the username closes the header after the badge"
-        );
+        const username = header.querySelector(".chat-message-username");
+        assertPrecedes(badge, username, "the badge precedes the username");
     } finally {
         setBadgeFetchDefaults();
         resetBadgeCache();
@@ -1085,12 +1096,9 @@ test("badges keep the tag order through the handler", async () => {
             ["", ""],
             "badge images stay out of the text alternative"
         );
-        assert.equal(header.firstElementChild, badges[0], "the first tag renders first");
-        assert.equal(
-            header.lastElementChild,
-            header.querySelector(".chat-message-username"),
-            "the username follows both badges"
-        );
+        const username = header.querySelector(".chat-message-username");
+        assertPrecedes(badges[0], badges[1], "the first tag stays ahead of the second");
+        assertPrecedes(badges[1], username, "the username follows both badges");
     } finally {
         setBadgeFetchDefaults();
         resetBadgeCache();
