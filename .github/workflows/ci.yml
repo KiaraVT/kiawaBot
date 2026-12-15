@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'CHANGELOG.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,16 +19,16 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    # Run on pushes and standard PR events (opened, synchronize, reopened). Label
-    # mutations (labeled, unlabeled) skip validate with zero runner minutes while
-    # the workflow run still starts, so the persona review workflows re-resolve
-    # their state and cancel obsolete in-progress reviews.
-    if: |
+  # Run on pushes and standard PR events (opened, synchronize, reopened). Label
+  # mutations (labeled, unlabeled) skip every job with zero runner minutes while
+  # the workflow run still starts, so the persona review workflows re-resolve
+  # their state and cancel obsolete in-progress reviews.
+  secrets:
+    if: >-
       github.event_name != 'pull_request' ||
       (github.event.action != 'labeled' && github.event.action != 'unlabeled')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +49,43 @@ jobs:
 
       - name: Run secret heuristic scan
         run: python scripts/check_secrets_heuristic.py
+
+  workflows:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint workflow files
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          shellcheck: true
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify action pinning
+        run: python scripts/check_action_pins.py
+
+  lint:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -77,13 +118,104 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
-      - name: Run Node.js unit tests
-        timeout-minutes: 2
-        run: npm test
+      - name: Lint the Dockerfile
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+  test-node:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+
+      - name: Install Node.js dependencies
+        run: npm ci
+
+      - name: Run Node.js tests with coverage thresholds
+        timeout-minutes: 5
+        run: npm run test:coverage
+
+  test-python:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - name: Run Python unit tests
         run: python -m unittest discover tests
 
+  build:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the Compose file
+        # The Compose file declares env_file: .env, and CI has no secrets file.
+        run: |
+          touch .env
+          docker compose config --quiet
+
       - name: Verify Docker container build
         timeout-minutes: 5
         run: docker build -t kiara-bot:ci .
+
+      - name: Scan the image for vulnerabilities
+        # A new upstream advisory blocks a merge to main, not an unrelated PR.
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: kiara-bot:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: ${{ github.event_name == 'push' && '1' || '0' }}
+          format: table
+
+  dependency-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'labeled' && github.event.action != 'unlabeled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          # Findings stay in the job log, so no comment lands on every PR.
+          comment-summary-in-pr: never

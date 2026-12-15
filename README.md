@@ -6,7 +6,7 @@ KiaraBot is an integrated stream companion bot, live overlay, and web dashboard 
 
 ## Architecture Overview
 
-KiaraBot is built on Node.js 22 (ESM) and consists of four primary components:
+KiaraBot is built on Node.js 26 (ESM) and consists of four primary components:
 
 ```
 +-------------------------------------------------------------+
@@ -184,7 +184,7 @@ The page also honors `prefers-reduced-motion: reduce` and zeroes both durations 
 
 ## Prerequisites
 
-- **Node.js**: 22.0.0 or higher
+- **Node.js**: 26.0.0 or higher
 - **npm**: 10.0.0 or higher
 - **Python**: 3.12 or higher (for CI verification scripts and security tooling)
 - **Docker & Docker Compose**: Optional, for containerized deployments

@@ -1,8 +1,10 @@
-# Use Node.js 22 Alpine for smaller image size
-FROM node:26-alpine
+# Use Node.js 26 Alpine for smaller image size.
+# node:26-alpine, pinned to the multi-arch index digest.
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e
 
-# Install curl for health checks and process management
-RUN apk add --no-cache curl
+# Install curl for health checks and process management.
+# Pin the exact apk build so a repository rotation cannot change the image silently.
+RUN apk add --no-cache curl=8.23.0-r0
 
 # Set working directory
 WORKDIR /app
@@ -35,7 +37,7 @@ EXPOSE 3000 8081
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -f http://127.0.0.1:8081/health || exit 1
+  CMD ["curl", "-f", "http://127.0.0.1:8081/health"]
 
 # Start both the bot and web server
 CMD ["node", "start.js"]

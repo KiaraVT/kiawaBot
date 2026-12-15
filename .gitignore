@@ -135,9 +135,6 @@ dist
 .yarn/install-state.gz
 .pnp.*
 
-# Docker
-.dockerignore
-
 # Environment files
 .env
 .env.local

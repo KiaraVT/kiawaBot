@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added scheduler coverage for the chat command path through to a delivered post, the `resolveCommandPath` guards, the event-mode pause and resume wiring, command read failures, the `!settimezone` re-anchor, a failed command list read, the unusable-zone warning latch, the jitter draw and its non-positive budget, the resume fallback for an unusable zone, and a rejecting post that must log and keep the queue draining. The timer list and pending queue tests now assert order, labels, and the dropped tag, and the graceful-exit test restores the shared scheduler. The chat-level tests wait on the post chain instead of a fixed delay, and an after hook closes the live handles so a filtered run exits.
 - `!timerlist` and `!timeradd` now share the scheduler record rules through `selectTimedRecords` and `hasTimerResponse`, so a record with a blank response is refused and no longer listed. The interval bounds in the replies come from `MIN_INTERVAL_MINUTES` and `MAX_INTERVAL_MINUTES`.
 - Added overlay render coverage for channel badge tiers and global Twitch emotes. A rendered page proves the channel tier wins over a colliding global tier through the real chat handler, badges keep the tag order, emote fragments become Twitch CDN images in place, gigantified redeems add the large class, and unicode text stays intact with its angle brackets escaped.
+- Added a split CI pipeline with parallel secret scan, workflow lint, lint, Node test, Python test, build, and dependency review jobs. A failing gate no longer waits behind unrelated steps.
+- Added `scripts/check_action_pins.py` and its tests, so a tag or branch action reference fails CI.
+- Added actionlint with shellcheck, hadolint at warning level, and a Trivy image scan. The image scan blocks a merge to `main` and reports without failing a pull request.
 
 ### Changed
 - Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.
@@ -29,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bumped ESLint from 10.15.0 to 10.16.0 and `@eslint/config-array` from 0.23.6 to 0.23.7. The release adds editor suggestions to three rules and fixes rule behavior in several others. It changes no lint result in this repository.
 - Bumped `actions/setup-node` from 7.1.0 to 7.2.0. The release adds an optional `allow-alpha` input and filters prereleases when resolving version aliases. The workflow pins an exact Node.js version, so neither change applies.
 - Added `jsdom` 31.3.0 as a devDependency so the overlay test can render `webserver/www/chatwidget.html` and assert that a chat message reaches the page.
+- ESLint now fails on any warning. The `lint` script passes `--max-warnings 0`, every enabled rule is an error, and the 14 existing findings are resolved.
+- Added a `test:coverage` script with line, branch, and function thresholds, and CI runs the Node suite through it.
+- Added a tracked `.dockerignore`, pinned the base image by digest, and pinned the `curl` apk build.
+- Raised the documented runtime to Node.js 26, added an `engines` field, and added a `.nvmrc`.
+- Dependabot now groups minor and patch updates per ecosystem, waits a seven day cooldown, uses a `chore` commit prefix, and lowers the open pull request limit.
+- Documentation-only pull requests skip CI through `paths-ignore`.
 
 ### Fixed
 - Kept a `!settimezone` re-anchor effective while event mode holds the timers. A paused slot is rebuilt in the new zone and armed on resume, and wall-anchored entries resume on their stored slot instead of a fresh interval.

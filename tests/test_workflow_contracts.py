@@ -1,8 +1,11 @@
 """Tests verifying GitHub Actions workflow structural contracts."""
 
+import json
 from pathlib import Path
 import re
 import unittest
+
+from scripts.check_action_pins import collect_violations
 
 
 PERSONAS_REF = "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
@@ -366,16 +369,174 @@ class WorkflowContractsTestCase(unittest.TestCase):
         """CI must use the production Node version and bound the test step."""
         workflow_file = self.workflows_dir / "ci.yml"
         content = workflow_file.read_text(encoding="utf-8")
+        jobs = extract_workflow_jobs(content)
+        nvmrc = (self.repo_root / ".nvmrc").read_text(encoding="utf-8").strip()
 
-        self.assertIn('node-version: "26.13.1"', content)
-        self.assertIn(
-            "- name: Run Node.js unit tests\n        timeout-minutes: 2\n        run: npm test",
-            content,
+        self.assertIn(f'node-version: "{nvmrc}"', content)
+        self.assertIn("Run Node.js tests with coverage thresholds", jobs["test-node"])
+        self.assertRegex(jobs["test-node"], r"timeout-minutes: \d+")
+
+
+CI_WORKFLOW = "ci.yml"
+CI_JOB_NAMES = (
+    "secrets",
+    "workflows",
+    "lint",
+    "test-node",
+    "test-python",
+    "build",
+    "dependency-review",
+)
+DOC_PATH_IGNORES = ("'docs/**'", "'README.md'", "'CHANGELOG.md'")
+# Lowest coverage the gate may keep. Raising a value needs no test edit.
+COVERAGE_FLOORS = {"lines": 78, "branches": 76, "functions": 78}
+LABEL_GUARD = (
+    "github.event_name != 'pull_request' ||\n"
+    "      (github.event.action != 'labeled' && github.event.action != 'unlabeled')"
+)
+
+
+class CiPipelineContractsTestCase(unittest.TestCase):
+    """Verify the split CI pipeline keeps its gates and its scopes."""
+
+    def setUp(self) -> None:
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.workflow_file = self.repo_root / ".github" / "workflows" / CI_WORKFLOW
+        self.content = self.workflow_file.read_text(encoding="utf-8")
+        self.jobs = extract_workflow_jobs(self.content)
+
+    def test_pipeline_has_the_expected_jobs(self) -> None:
+        self.assertEqual(set(self.jobs), set(CI_JOB_NAMES))
+        self.assertEqual(len(self.jobs), len(CI_JOB_NAMES))
+
+    def test_every_job_runs_independently(self) -> None:
+        for job_name, job_body in self.jobs.items():
+            self.assertNotIn(
+                "needs:",
+                job_body,
+                f"Job '{job_name}' must not wait on another job.",
+            )
+
+    def test_documentation_only_pull_requests_skip_the_pipeline(self) -> None:
+        pull_request = "\n".join(extract_trigger_block(self.content, "pull_request"))
+        push = "\n".join(extract_trigger_block(self.content, "push"))
+
+        self.assertIn("paths-ignore:", pull_request)
+        for pattern in DOC_PATH_IGNORES:
+            self.assertIn(pattern, pull_request)
+        self.assertNotIn("paths-ignore:", push)
+        for pattern in DOC_PATH_IGNORES:
+            self.assertNotIn(pattern, push)
+
+    def test_workflow_level_permissions_are_read_only(self) -> None:
+        self.assertEqual(extract_permissions_block(self.content), {"contents": "read"})
+
+    def test_every_building_job_has_a_timeout(self) -> None:
+        for job_name, job_body in self.jobs.items():
+            self.assertRegex(
+                job_body,
+                r"(?m)^ {4}timeout-minutes: \d+$",
+                f"Job '{job_name}' must bound its own runtime.",
+            )
+
+    def test_label_events_skip_every_job(self) -> None:
+        for job_name, job_body in self.jobs.items():
+            if job_name == "dependency-review":
+                continue
+            self.assertIn(
+                LABEL_GUARD,
+                job_body,
+                f"Job '{job_name}' must skip label-only events.",
+            )
+
+    def test_secret_scanning_covers_history_and_the_working_tree(self) -> None:
+        secrets = self.jobs["secrets"]
+        self.assertIn("fetch-depth: 0", secrets)
+        self.assertIn("gitleaks/gitleaks-action@", secrets)
+        self.assertIn("python scripts/check_secrets_heuristic.py", secrets)
+
+    def test_workflow_job_lints_and_verifies_pins(self) -> None:
+        workflows = self.jobs["workflows"]
+        self.assertIn("raven-actions/actionlint@", workflows)
+        self.assertIn("shellcheck: true", workflows)
+        self.assertIn("python scripts/check_action_pins.py", workflows)
+
+    def test_lint_job_runs_eslint_and_hadolint(self) -> None:
+        lint = self.jobs["lint"]
+        self.assertIn("run: npm run lint", lint)
+        self.assertIn("hadolint/hadolint-action@", lint)
+        self.assertIn("failure-threshold: warning", lint)
+
+    def test_node_tests_enforce_coverage_thresholds(self) -> None:
+        self.assertIn("run: npm run test:coverage", self.jobs["test-node"])
+
+        manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
+        script = manifest["scripts"]["test:coverage"]
+
+        for metric, floor in COVERAGE_FLOORS.items():
+            match = re.search(rf"--test-coverage-{metric}=(\d+)", script)
+            self.assertIsNotNone(match, f"--test-coverage-{metric} is missing")
+            self.assertGreaterEqual(
+                int(match.group(1)),
+                floor,
+                f"--test-coverage-{metric} must stay at or above {floor}",
+            )
+
+    def test_runtime_pins_agree_between_local_and_ci(self) -> None:
+        nvmrc = (self.repo_root / ".nvmrc").read_text(encoding="utf-8").strip()
+        ci_versions = re.findall(r'node-version:\s*"?([^"\s]+)"?', self.content)
+        self.assertTrue(ci_versions, "CI must set a node-version")
+
+        for version in ci_versions:
+            self.assertEqual(version, nvmrc)
+
+        manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
+        minimum = re.fullmatch(
+            r">=\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+            manifest["engines"]["node"],
         )
+        self.assertIsNotNone(minimum, "engines.node must state a >= minimum")
+
+        bound = tuple(int(part) if part else 0 for part in minimum.groups())
+        self.assertLessEqual(bound, tuple(int(part) for part in nvmrc.split(".")))
+
+    def test_python_tests_run_the_discovered_suite(self) -> None:
+        self.assertIn(
+            "run: python -m unittest discover tests",
+            self.jobs["test-python"],
+        )
+
+    def test_build_job_validates_compose_and_scans_the_image(self) -> None:
+        build = self.jobs["build"]
+        self.assertIn("docker compose config --quiet", build)
+        self.assertIn("aquasecurity/trivy-action@", build)
+        self.assertIn("severity: CRITICAL,HIGH", build)
+        self.assertIn("ignore-unfixed: true", build)
+
+    def test_image_scan_only_blocks_on_main(self) -> None:
+        self.assertIn(
+            "exit-code: ${{ github.event_name == 'push' && '1' || '0' }}",
+            self.jobs["build"],
+        )
+
+    def test_dependency_review_is_pull_request_only(self) -> None:
+        review = self.jobs["dependency-review"]
+        self.assertIn("github.event_name == 'pull_request'", review)
+        self.assertIn("actions/dependency-review-action@", review)
+        self.assertNotIn("comment-summary-in-pr: always", review)
+        self.assertIn("comment-summary-in-pr: never", review)
+
+    def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
+        violations = [
+            violation
+            for violation in collect_violations(self.repo_root)
+            if violation.path.as_posix() == f".github/workflows/{CI_WORKFLOW}"
+        ]
+        self.assertEqual(violations, [])
+        self.assertIn("uses:", self.content)
 
 
 PAGES_WORKFLOW = "pages.yml"
-PINNED_ACTION_PATTERN = re.compile(r"@[0-9a-f]{40}$")
 
 
 def extract_permissions_block(content: str) -> dict[str, str]:
@@ -398,6 +559,23 @@ def extract_permissions_block(content: str) -> dict[str, str]:
     return permissions
 
 
+def extract_trigger_block(content: str, trigger: str) -> list[str]:
+    """Return the lines of one trigger mapping under the top level on: key."""
+    header = f"  {trigger}:"
+    block: list[str] = []
+    inside = False
+    for line in content.splitlines():
+        if not inside:
+            inside = line == header
+            continue
+        if line and not line.startswith("  "):
+            break
+        if line.startswith("  ") and not line.startswith("    "):
+            break
+        block.append(line)
+    return block
+
+
 class PagesWorkflowContractsTestCase(unittest.TestCase):
     """Verify the Pages deploy workflow keeps validation and deploy separate."""
 
@@ -413,12 +591,13 @@ class PagesWorkflowContractsTestCase(unittest.TestCase):
         self.assertIn("deploy", self.jobs)
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
-        uses_lines = [
-            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
+        violations = [
+            violation
+            for violation in collect_violations(self.repo_root)
+            if violation.path.as_posix() == f".github/workflows/{PAGES_WORKFLOW}"
         ]
-        self.assertTrue(uses_lines)
-        for line in uses_lines:
-            self.assertRegex(line, PINNED_ACTION_PATTERN)
+        self.assertEqual(violations, [])
+        self.assertIn("uses:", self.content)
 
     def test_checkout_disables_persisted_credentials(self) -> None:
         self.assertIn("persist-credentials: false", self.content)

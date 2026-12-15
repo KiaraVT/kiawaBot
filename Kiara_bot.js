@@ -176,17 +176,11 @@ const primeValue = 2.50;
 //const t3Value = 6;
 //const primeValue = 1;
 const broadcasterID = process.env.BROADCASTER_ID;
-const channelName = process.env.BROADCASTER_NAME;
 //details for Twitch OAuth
 const clientId = process.env.CLIENT_ID;
 const clientSecret = process.env.CLIENT_SECRET;
-const yt_clientId = process.env.YT_CLIENT_ID;
-const yt_clientSecret = process.env.YT_CLIENT_SECRET;
 const botID = process.env.BOT_ID;
-const botName = process.env.BOT_NAME;
-const INCENTIVEPATH = process.env.INCENTIVE_PATH;
 var incentiveAmount;
-var incentiveGoal;
 const scopes = [
     'bits:read',
     'channel:read:subscriptions',
@@ -215,8 +209,6 @@ const scopes = [
     'moderator:read:vips'
 ];
 
-const yt_scopes = [
-];
 //Variables for the !server command
 var servers = ["the Hyrule", "the BOP", "the Eorzean", "the Aether",
     "Your Mom's ", "the Zebes", "the Adamantoise", "the Atlantis",
@@ -960,10 +952,10 @@ async function getBadgeVersion(set_id, version_id, options = {}) {
 
 
 function serverBoop(user_id, duration, reason) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve, _reject) => {
         apiPostRequest('moderation/bans', { broadcaster_id: broadcasterID, moderator_id: broadcasterID }, { "data": { "user_id": user_id, "duration": duration, "reason": reason } })
             .then(data => resolve(data.data))
-            .catch(error => {
+            .catch(_error => {
                 console.log("Error when doin' a boop");
                 setTimeout(() => { postMessage(botID, 'kiawaBONK kiawaBONK') }, 3000);
                 setTimeout(() => { postMessage(botID, 'kiawaWat') }, 6000);
@@ -1013,7 +1005,6 @@ function handleAuthFileStatusChange(status) {
 
 function InitializeIncentive() {
     incentiveAmount = incentiveData.read('incentive.amount');
-    incentiveGoal = incentiveData.read('incentive.goal');
 }
 
 function handleIncentiveFileStatusChange(status) {
@@ -1397,7 +1388,6 @@ class TesManager {
 const tesManager = new TesManager();
 const subCondition = { broadcaster_user_id: broadcasterID};
 const subCondition2 = { broadcaster_user_id: broadcasterID, user_id: broadcasterID};
-const subConditionMod = { broadcaster_user_id: broadcasterID, moderator_user_id: broadcasterID};
 const OVERLAY_WEBSOCKET_PORT = DEFAULT_OVERLAY_PORT;
 const OVERLAY_HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const OVERLAY_MAX_CLIENTS = 64;
@@ -2039,7 +2029,7 @@ tesManager.queueSubscription('stream.online', subCondition, event => {
     }
 });
 
-tesManager.queueSubscription('stream.offline', subCondition, event => {
+tesManager.queueSubscription('stream.offline', subCondition, _event => {
     setStreamLive(false);
     let streak_List;
     try {
@@ -2415,9 +2405,8 @@ function processDuelQueue(options = {}) {
     }
 }
 
-let duelInterval = null;
 if (isMainModule) {
-    duelInterval = setInterval(processDuelQueue, 15 * 1000);
+    setInterval(processDuelQueue, 15 * 1000);
 }
 
 // function updateIncentiveFile() {
@@ -2777,7 +2766,7 @@ async function messageHandler(tags, options = {}) {
     }
 
     if (message.toLowerCase() === '!yabai') {
-        var pick = Math.floor(Math.random() * 101)
+        pick = Math.floor(Math.random() * 101)
         if (pick < 50) {
             postMessage(botID, `@${channel} is ${pick}% yabai kiawaLuck`);
         }
@@ -2793,7 +2782,7 @@ async function messageHandler(tags, options = {}) {
     }
 
     if (message.toLowerCase() === '!seiso') {
-        var pick = Math.floor(Math.random() * 101)
+        pick = Math.floor(Math.random() * 101)
         if (pick < 50) {
             postMessage(botID, `@${channel} is ${pick}% seiso kiawaS`);
         }
