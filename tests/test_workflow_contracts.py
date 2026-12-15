@@ -369,9 +369,123 @@ class WorkflowContractsTestCase(unittest.TestCase):
 
         self.assertIn('node-version: "26.13.1"', content)
         self.assertIn(
-            "- name: Run Node.js unit tests\n        timeout-minutes: 2\n        run: npm test",
+            "- name: Run Node.js tests with coverage thresholds\n"
+            "        timeout-minutes: 5\n"
+            "        run: npm run test:coverage",
             content,
         )
+
+
+CI_WORKFLOW = "ci.yml"
+CI_JOB_NAMES = (
+    "secrets",
+    "workflows",
+    "lint",
+    "test-node",
+    "test-python",
+    "build",
+    "dependency-review",
+)
+DOC_PATH_IGNORES = ("'docs/**'", "'README.md'", "'CHANGELOG.md'")
+LABEL_GUARD = (
+    "github.event_name != 'pull_request' ||\n"
+    "      (github.event.action != 'labeled' && github.event.action != 'unlabeled')"
+)
+
+
+class CiPipelineContractsTestCase(unittest.TestCase):
+    """Verify the split CI pipeline keeps its gates and its scopes."""
+
+    def setUp(self) -> None:
+        self.repo_root = Path(__file__).resolve().parent.parent
+        self.workflow_file = self.repo_root / ".github" / "workflows" / CI_WORKFLOW
+        self.content = self.workflow_file.read_text(encoding="utf-8")
+        self.jobs = extract_workflow_jobs(self.content)
+        self.normalized = " ".join(self.content.split())
+
+    def test_pipeline_has_the_expected_jobs(self) -> None:
+        self.assertEqual(tuple(self.jobs), CI_JOB_NAMES)
+
+    def test_documentation_only_pull_requests_skip_the_pipeline(self) -> None:
+        self.assertIn("paths-ignore:", self.content)
+        for pattern in DOC_PATH_IGNORES:
+            self.assertIn(pattern, self.content)
+
+    def test_workflow_level_permissions_are_read_only(self) -> None:
+        self.assertEqual(extract_permissions_block(self.content), {"contents": "read"})
+
+    def test_every_building_job_has_a_timeout(self) -> None:
+        for job_name, job_body in self.jobs.items():
+            self.assertIn(
+                "timeout-minutes:",
+                job_body,
+                f"Job '{job_name}' must bound its runtime.",
+            )
+
+    def test_label_events_skip_every_job(self) -> None:
+        for job_name, job_body in self.jobs.items():
+            if job_name == "dependency-review":
+                continue
+            self.assertIn(
+                LABEL_GUARD,
+                job_body,
+                f"Job '{job_name}' must skip label-only events.",
+            )
+
+    def test_secret_scanning_covers_history_and_the_working_tree(self) -> None:
+        secrets = self.jobs["secrets"]
+        self.assertIn("fetch-depth: 0", secrets)
+        self.assertIn("gitleaks/gitleaks-action@", secrets)
+        self.assertIn("python scripts/check_secrets_heuristic.py", secrets)
+
+    def test_workflow_job_lints_and_verifies_pins(self) -> None:
+        workflows = self.jobs["workflows"]
+        self.assertIn("raven-actions/actionlint@", workflows)
+        self.assertIn("shellcheck: true", workflows)
+        self.assertIn("python scripts/check_action_pins.py", workflows)
+
+    def test_lint_job_runs_eslint_and_hadolint(self) -> None:
+        lint = self.jobs["lint"]
+        self.assertIn("run: npm run lint", lint)
+        self.assertIn("hadolint/hadolint-action@", lint)
+        self.assertIn("failure-threshold: warning", lint)
+
+    def test_node_tests_enforce_coverage_thresholds(self) -> None:
+        self.assertIn("run: npm run test:coverage", self.jobs["test-node"])
+
+    def test_python_tests_run_the_discovered_suite(self) -> None:
+        self.assertIn(
+            "run: python -m unittest discover tests",
+            self.jobs["test-python"],
+        )
+
+    def test_build_job_validates_compose_and_scans_the_image(self) -> None:
+        build = self.jobs["build"]
+        self.assertIn("docker compose config --quiet", build)
+        self.assertIn("aquasecurity/trivy-action@", build)
+        self.assertIn("severity: CRITICAL,HIGH", build)
+        self.assertIn("ignore-unfixed: true", build)
+
+    def test_image_scan_only_blocks_on_main(self) -> None:
+        self.assertIn(
+            "exit-code: ${{ github.event_name == 'push' && '1' || '0' }}",
+            self.jobs["build"],
+        )
+
+    def test_dependency_review_is_pull_request_only(self) -> None:
+        review = self.jobs["dependency-review"]
+        self.assertIn("github.event_name == 'pull_request'", review)
+        self.assertIn("actions/dependency-review-action@", review)
+        self.assertNotIn("comment-summary-in-pr: always", review)
+        self.assertIn("comment-summary-in-pr: never", review)
+
+    def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
+        uses_lines = [
+            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
+        ]
+        self.assertTrue(uses_lines)
+        for line in uses_lines:
+            self.assertRegex(line, PINNED_ACTION_PATTERN)
 
 
 PAGES_WORKFLOW = "pages.yml"
