@@ -146,22 +146,37 @@ export function formatTimerList(entries, maxLength = DEFAULT_LIST_MAX_LENGTH) {
 }
 
 /**
- * Validate command records into timer entries.
- * The first record for a tag wins, and unusable records are skipped with a warning.
+ * Whether a record carries a non-empty chat response.
+ *
+ * @param {unknown} record
+ * @returns {boolean}
+ */
+export function hasTimerResponse(record) {
+    return Boolean(record)
+        && typeof record === "object"
+        && typeof record.Response === "string"
+        && record.Response.trim() !== "";
+}
+
+/**
+ * Select the usable timed records from a command list.
+ * The first record for a tag wins; unusable records and later duplicates are skipped.
+ * The scheduler and `!timerlist` share this rule set.
  *
  * @param {unknown[]} records
- * @param {Console} logger
- * @returns {{entries: Array<{tag: string, intervalMinutes: number}>, skipped: number}}
+ * @returns {{
+ *   entries: Array<{tag: string, intervalMinutes: number}>,
+ *   skipped: Array<{position: number, tag: string, reason: string}>
+ * }}
  */
-function buildEntries(records, logger) {
+export function selectTimedRecords(records) {
     const entries = [];
+    const skipped = [];
     const seenTags = new Set();
-    let skipped = 0;
 
     records.forEach((record, position) => {
         if (!record || typeof record !== "object") {
-            logger.warn(`[Timers] Skipped non-object record at position ${position}.`);
-            skipped += 1;
+            skipped.push({ position, tag: "", reason: "shape" });
             return;
         }
         if (record.Timer !== "Yes") {
@@ -169,40 +184,73 @@ function buildEntries(records, logger) {
         }
         const tag = typeof record.Tag === "string" ? record.Tag.trim() : "";
         if (!tag) {
-            logger.warn(`[Timers] Skipped timed record at position ${position} without a tag.`);
-            skipped += 1;
+            skipped.push({ position, tag, reason: "tag" });
             return;
         }
         const tagKey = tag.toLowerCase();
         if (seenTags.has(tagKey)) {
-            logger.warn(`[Timers] Skipped duplicate timed tag "${tag}".`);
-            skipped += 1;
+            skipped.push({ position, tag, reason: "duplicate" });
             return;
         }
-        if (typeof record.Response !== "string" || record.Response.trim() === "") {
-            logger.warn(`[Timers] Skipped timed tag "${tag}" without a response.`);
-            skipped += 1;
+        if (!hasTimerResponse(record)) {
+            skipped.push({ position, tag, reason: "response" });
             return;
         }
         if (!isValidIntervalMinutes(record.IntervalMinutes)) {
-            logger.warn(`[Timers] Skipped timed tag "${tag}" with an invalid interval.`);
-            skipped += 1;
+            skipped.push({ position, tag, reason: "interval" });
             return;
         }
         seenTags.add(tagKey);
-        entries.push({
-            tag,
-            intervalMinutes: record.IntervalMinutes,
+        entries.push({ tag, intervalMinutes: record.IntervalMinutes });
+    });
+
+    return { entries, skipped };
+}
+
+/**
+ * @param {{position: number, tag: string, reason: string}} skip
+ * @returns {string}
+ */
+function describeSkip({ position, tag, reason }) {
+    switch (reason) {
+        case "shape":
+            return `[Timers] Skipped non-object record at position ${position}.`;
+        case "tag":
+            return `[Timers] Skipped timed record at position ${position} without a tag.`;
+        case "duplicate":
+            return `[Timers] Skipped duplicate timed tag "${tag}".`;
+        case "response":
+            return `[Timers] Skipped timed tag "${tag}" without a response.`;
+        default:
+            return `[Timers] Skipped timed tag "${tag}" with an invalid interval.`;
+    }
+}
+
+/**
+ * Validate command records into scheduler entries.
+ *
+ * @param {unknown[]} records
+ * @param {Console} logger
+ * @returns {{entries: Array<object>, skipped: number}}
+ */
+function buildEntries(records, logger) {
+    const { entries, skipped } = selectTimedRecords(records);
+    for (const skip of skipped) {
+        logger.warn(describeSkip(skip));
+    }
+
+    return {
+        entries: entries.map((entry) => ({
+            ...entry,
             nextHandle: null,
             retryHandle: null,
             nextDueMs: 0,
             nextWallDueMs: 0,
             anchorWallMs: 0,
             retries: 0
-        });
-    });
-
-    return { entries, skipped };
+        })),
+        skipped: skipped.length
+    };
 }
 
 /**
@@ -548,7 +596,6 @@ export class TimedMessagesScheduler {
     }
 
     /**
-     * @param {string} item
      * @returns {void}
      */
     #enterFallbackMode() {

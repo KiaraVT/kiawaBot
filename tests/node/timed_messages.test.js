@@ -177,6 +177,10 @@ test.afterEach(() => {
     kiaraBot.timedMessagesScheduler.stop();
 });
 
+test.after(async () => {
+    await kiaraBot.performGracefulExit({ exitProcess: false });
+});
+
 test("isValidIntervalMinutes enforces whole minutes inside the bounds", () => {
     assert.equal(isValidIntervalMinutes(MIN_INTERVAL_MINUTES), true);
     assert.equal(isValidIntervalMinutes(MAX_INTERVAL_MINUTES), true);
@@ -1013,7 +1017,7 @@ test("a broadcaster !settimezone re-anchors the pending timer slot", async () =>
         await waitForStable(() => linksPosts().length, "the post count to settle");
         assert.equal(linksPosts().length, 1, "the old UTC slot must not fire");
         timers.advance(MINUTE_MS);
-        await waitForStable(() => linksPosts().length, "the re-anchored post to settle");
+        await waitFor(() => linksPosts().length === 2, "the re-anchored post");
         assert.equal(linksPosts().length, 2);
 
         const local = DateTime.fromMillis(timers.wallNowMs(), { zone: "Asia/Tokyo" });
@@ -1139,6 +1143,26 @@ test("timer commands manage the command file", async () => {
     assert.equal(replies.at(-1), "@moderator !links off. Built-in rotation is active.");
 });
 
+test("!timerlist lists only the records the scheduler would arm", async () => {
+    fs.writeFileSync(COMMAND_FILE, JSON.stringify([
+        { Index: "1", Tag: "live", Response: "Links here", Timer: "Yes", IntervalMinutes: 10 },
+        { Index: "2", Tag: "blank", Response: "   ", Timer: "Yes", IntervalMinutes: 10 },
+        { Index: "3", Tag: "untimed", Response: "Plain", Timer: "No" },
+        { Index: "4", Tag: "wide", Response: "Wide", Timer: "Yes", IntervalMinutes: MAX_INTERVAL_MINUTES + 1 },
+        { Index: "5", Tag: "live", Response: "Duplicate", Timer: "Yes", IntervalMinutes: 20 },
+        { Index: "6", Response: "No tag", Timer: "Yes", IntervalMinutes: 10 }
+    ], null, 2));
+
+    const replies = [];
+    await kiaraBot.handleTimerCommand("!timerlist", ["!timerlist"], {
+        channel: "broadcaster",
+        ismod: true,
+        notify: (message) => replies.push(message)
+    });
+
+    assert.deepEqual(replies, ["@broadcaster timers: !live (10 min)"]);
+});
+
 test("timer command errors are specific and do not write", async () => {
     const originalRecords = [
         { Index: "1", Tag: "plain", Response: "Plain", Timer: "No" },
@@ -1150,7 +1174,7 @@ test("timer command errors are specific and do not write", async () => {
     const context = { channel: "broadcaster", ismod: true, notify: (message) => replies.push(message) };
 
     await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd"], context);
-    assert.equal(replies.at(-1), "@broadcaster usage: !timeradd <tag> <1-1440>");
+    assert.equal(replies.at(-1), `@broadcaster usage: !timeradd <tag> <${MIN_INTERVAL_MINUTES}-${MAX_INTERVAL_MINUTES}>`);
 
     await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "missing", "10"], context);
     assert.equal(replies.at(-1), "@broadcaster unknown tag !missing.");
@@ -1159,7 +1183,7 @@ test("timer command errors are specific and do not write", async () => {
     assert.equal(replies.at(-1), "@broadcaster !silent has no response.");
 
     await kiaraBot.handleTimerCommand("!timeradd", ["!timeradd", "plain", "0"], context);
-    assert.equal(replies.at(-1), "@broadcaster interval 1-1440.");
+    assert.equal(replies.at(-1), `@broadcaster interval ${MIN_INTERVAL_MINUTES}-${MAX_INTERVAL_MINUTES}.`);
 
     await kiaraBot.handleTimerCommand("!timerremove", ["!timerremove", "plain"], context);
     assert.equal(replies.at(-1), "@broadcaster !plain not timed.");

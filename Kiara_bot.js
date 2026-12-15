@@ -76,10 +76,14 @@ import {
 import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
 import {
     TimedMessagesScheduler,
+    MAX_INTERVAL_MINUTES,
+    MIN_INTERVAL_MINUTES,
     formatTimerList,
+    hasTimerResponse,
     isTimersEnabled,
     isValidIntervalMinutes,
-    parseActivityWindowMinutes
+    parseActivityWindowMinutes,
+    selectTimedRecords
 } from "./TimedMessagesHelper.js";
 import { WebSocketServer } from "ws";
 import express from "express"
@@ -2557,20 +2561,7 @@ async function handleTimerList(channel, notify) {
         return;
     }
 
-    const seen = new Set();
-    const entries = [];
-    for (const record of Array.isArray(records) ? records : []) {
-        if (!record || record.Timer !== "Yes" || typeof record.Tag !== "string") {
-            continue;
-        }
-        const tag = record.Tag.trim();
-        const tagKey = tag.toLowerCase();
-        if (!tag || seen.has(tagKey) || !isValidIntervalMinutes(record.IntervalMinutes)) {
-            continue;
-        }
-        seen.add(tagKey);
-        entries.push({ tag, intervalMinutes: record.IntervalMinutes });
-    }
+    const { entries } = selectTimedRecords(Array.isArray(records) ? records : []);
 
     if (entries.length === 0) {
         await notify(`@${channel} no timers configured; the built-in rotation is active.`);
@@ -2586,20 +2577,21 @@ async function handleTimerList(channel, notify) {
  * @returns {Promise<void>}
  */
 async function handleTimerAdd(args, channel, notify) {
+    const intervalRange = `${MIN_INTERVAL_MINUTES}-${MAX_INTERVAL_MINUTES}`;
     if (args.length < 3) {
-        await notify(`@${channel} usage: !timeradd <tag> <1-1440>`);
+        await notify(`@${channel} usage: !timeradd <tag> <${intervalRange}>`);
         return;
     }
 
     const tag = normalizeTimerTag(args[1]);
     if (!tag) {
-        await notify(`@${channel} usage: !timeradd <tag> <1-1440>`);
+        await notify(`@${channel} usage: !timeradd <tag> <${intervalRange}>`);
         return;
     }
 
     const rawMinutes = String(args[2]).trim();
     if (!/^\d+$/.test(rawMinutes) || !isValidIntervalMinutes(Number(rawMinutes))) {
-        await notify(`@${channel} interval 1-1440.`);
+        await notify(`@${channel} interval ${intervalRange}.`);
         return;
     }
     const intervalMinutes = Number(rawMinutes);
@@ -2615,7 +2607,7 @@ async function handleTimerAdd(args, channel, notify) {
                 await notify(`@${channel} unknown tag !${tag}.`);
                 return;
             }
-            if (typeof record.Response !== "string" || record.Response.trim() === "") {
+            if (!hasTimerResponse(record)) {
                 await notify(`@${channel} !${tag} has no response.`);
                 return;
             }
