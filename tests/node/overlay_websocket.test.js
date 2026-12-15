@@ -991,6 +991,193 @@ test("a chat message reaches a rendered overlay page", async () => {
 
 let messageSequence = 0;
 
+const CHANNEL_BADGE_IMAGE = "https://example.test/channel-tier.png";
+const GLOBAL_BADGE_IMAGE = "https://example.test/global-tier.png";
+const EMOTE_ID = "25";
+const EMOTE_URL = `https://static-cdn.jtvnw.net/emoticons/v2/${EMOTE_ID}/default/light/3.0`;
+
+/**
+ * Asserts that one node comes before another in document order, ignoring wrappers.
+ * @param {Element} earlier
+ * @param {Element} later
+ * @param {string} description
+ */
+function assertPrecedes(earlier, later, description) {
+    const { Node } = earlier.ownerDocument.defaultView;
+    assert.ok(
+        earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING,
+        description
+    );
+}
+
+
+test("a channel badge tier outranks a colliding global badge in the overlay", async () => {
+    resetBadgeCache();
+    setBadgeFetchDefaults({
+        channel: async () => [
+            { set_id: "subscriber", versions: [{ id: "1", image_url_4x: CHANNEL_BADGE_IMAGE }] }
+        ],
+        global: async () => [
+            { set_id: "subscriber", versions: [{ id: "1", image_url_4x: GLOBAL_BADGE_IMAGE }] }
+        ]
+    });
+    const page = await openOverlayPage();
+
+    try {
+        await messageHandler({
+            chatter_user_id: "badge-chatter",
+            chatter_user_name: "badge-chatter",
+            chatter_user_login: "kiawa_bot",
+            color: null,
+            message_id: "badge-message",
+            message: { text: "tier", fragments: [{ type: "text", text: "tier" }] },
+            badges: [{ set_id: "subscriber", id: "1" }]
+        }, { notify: async () => {} });
+
+        await waitFor(
+            () => page.document.querySelectorAll(".chat-message-header .badges").length === 1,
+            "the badge to render"
+        );
+        const badge = page.document.querySelector(".chat-message-header .badges");
+        assert.equal(
+            badge.getAttribute("src"),
+            CHANNEL_BADGE_IMAGE,
+            "the channel tier wins over the colliding global tier"
+        );
+        const header = page.document.querySelector(".chat-message-header");
+        const username = header.querySelector(".chat-message-username");
+        assertPrecedes(badge, username, "the badge precedes the username");
+    } finally {
+        setBadgeFetchDefaults();
+        resetBadgeCache();
+        await closeOverlayPage(page);
+    }
+});
+
+test("badges keep the tag order through the handler", async () => {
+    const firstImage = "https://example.test/first-badge.png";
+    const secondImage = "https://example.test/second-badge.png";
+    resetBadgeCache();
+    setBadgeFetchDefaults({
+        channel: async () => [
+            { set_id: "subscriber", versions: [{ id: "1", image_url_4x: firstImage }] },
+            { set_id: "premium", versions: [{ id: "2", image_url_4x: secondImage }] }
+        ],
+        global: async () => []
+    });
+    const page = await openOverlayPage();
+    try {
+        await messageHandler({
+            chatter_user_id: "order-chatter",
+            chatter_user_name: "order-chatter",
+            chatter_user_login: "kiawa_bot",
+            color: null,
+            message_id: "order-message",
+            message: { text: "order", fragments: [{ type: "text", text: "order" }] },
+            badges: [
+                { set_id: "subscriber", id: "1" },
+                { set_id: "premium", id: "2" }
+            ]
+        }, { notify: async () => {} });
+
+        await waitFor(
+            () => page.document.querySelectorAll(".chat-message-header .badges").length === 2,
+            "both badges to render"
+        );
+        const header = page.document.querySelector(".chat-message-header");
+        const badges = [...header.querySelectorAll(".badges")];
+        assert.deepEqual(
+            badges.map((badge) => badge.getAttribute("src")),
+            [firstImage, secondImage],
+            "the resolver keeps the order of the tag list"
+        );
+        assert.deepEqual(
+            badges.map((badge) => badge.getAttribute("alt")),
+            ["", ""],
+            "badge images stay out of the text alternative"
+        );
+        const username = header.querySelector(".chat-message-username");
+        assertPrecedes(badges[0], badges[1], "the first tag stays ahead of the second");
+        assertPrecedes(badges[1], username, "the username follows both badges");
+    } finally {
+        setBadgeFetchDefaults();
+        resetBadgeCache();
+        await closeOverlayPage(page);
+    }
+});
+
+test("a global emote fragment renders the Twitch emote image", async () => {
+    const page = await openOverlayPage();
+    try {
+        renderMessage(page.dom.window, {
+            fragments: [
+                { type: "text", text: "kappa " },
+                { type: "emote", text: "Kappa", emote: { id: EMOTE_ID } },
+                { type: "text", text: " kappa" }
+            ]
+        });
+
+        const body = page.document.querySelector(".chat-message-body");
+        const emote = body.querySelector("img.emote");
+        assert.ok(emote, "the emote is rendered as an image");
+        assert.equal(emote.getAttribute("src"), EMOTE_URL, "the image uses the Twitch CDN URL");
+        assert.equal(
+            body.textContent,
+            "kappa  kappa",
+            "the emote code does not repeat as text"
+        );
+        assert.equal(
+            body.childNodes[1],
+            emote,
+            "the emote keeps its position between the text fragments"
+        );
+        assert.equal(emote.classList.contains("emote-big"), false, "a plain emote stays small");
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("a gigantified emote redeem enlarges the rendered emote", async () => {
+    const page = await openOverlayPage();
+    try {
+        renderMessage(page.dom.window, {
+            messageType: "power_ups_gigantified_emote",
+            fragments: [{ type: "emote", text: "Kappa", emote: { id: EMOTE_ID } }]
+        });
+
+        const emote = page.document.querySelector(".chat-message-body img.emote");
+        assert.ok(emote, "the emote is rendered");
+        assert.ok(
+            emote.classList.contains("emote-big"),
+            "the gigantified message type adds the large class"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
+test("unicode text renders unchanged and markup stays escaped", async () => {
+    const page = await openOverlayPage();
+    try {
+        renderMessage(page.dom.window, { text: "kauai 🌺 <b>cut" });
+
+        const body = page.document.querySelector(".chat-message-body");
+        assert.equal(body.textContent, "kauai 🌺 <b>cut", "the unicode emoji survives rendering");
+        assert.equal(
+            body.innerHTML,
+            "kauai 🌺 &lt;b&gt;cut",
+            "the angle brackets stay escaped"
+        );
+        assert.equal(
+            body.querySelectorAll("b").length,
+            0,
+            "the parsed message holds no live element"
+        );
+    } finally {
+        await closeOverlayPage(page);
+    }
+});
+
 /**
  * Renders the overlay page in jsdom with animation durations short enough for tests.
  * @param {{speed?: string, exitSpeed?: string}} [durations]
@@ -1025,7 +1212,14 @@ async function openOverlayPage(durations = {}) {
 /**
  * Appends one message through the page's own renderer.
  * @param {import("jsdom").DOMWindow} window
- * @param {{id?: string, userID?: string, text?: string}} [message]
+ * @param {{
+ *     id?: string,
+ *     userID?: string,
+ *     text?: string,
+ *     fragments?: object[],
+ *     badges?: object[],
+ *     messageType?: string
+ * }} [message]
  * @returns {string} the message ID
  */
 function renderMessage(window, message = {}) {
@@ -1033,12 +1227,14 @@ function renderMessage(window, message = {}) {
     const id = message.id ?? `message-${messageSequence}`;
     const userID = message.userID ?? "synthetic-chatter";
     const text = message.text ?? "hello overlay";
+    const fragments = message.fragments ?? [{ type: "text", text }];
     window.addMessage({
         chatter_user_id: userID,
         color: null,
         message_id: id,
-        message: { fragments: [{ type: "text", text }] }
-    }, "synthetic-chatter", text, []);
+        message_type: message.messageType,
+        message: { fragments }
+    }, "synthetic-chatter", text, message.badges ?? []);
     return id;
 }
 
