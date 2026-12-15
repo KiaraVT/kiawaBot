@@ -20,12 +20,12 @@ export default [
             }
         },
         rules: {
-            "no-unused-vars": "warn",
-            "no-undef": "warn",
-            "no-empty": "warn",
-            "no-prototype-builtins": "warn",
-            "no-redeclare": "warn",
-            "no-useless-escape": "warn"
+            "no-unused-vars": ["error", { "args": "after-used", "argsIgnorePattern": "^_" }],
+            "no-undef": "error",
+            "no-empty": "error",
+            "no-prototype-builtins": "error",
+            "no-redeclare": "error",
+            "no-useless-escape": "error"
         }
     },
     {

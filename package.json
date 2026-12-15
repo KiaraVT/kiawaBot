@@ -28,7 +28,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "lint": "eslint .",
+    "test:coverage": "node --experimental-test-coverage --test-coverage-lines=78 --test-coverage-branches=76 --test-coverage-functions=78 --test",
+    "lint": "eslint . --max-warnings 0",
     "start": "node --env-file-if-exists .env start.js",
     "start:docker": "node start.js",
     "webserver": "node webserver/server.js",
