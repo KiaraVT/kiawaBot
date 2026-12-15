@@ -121,6 +121,50 @@ function createScheduler(overrides = {}) {
     return { scheduler, timers, posted, warnings };
 }
 
+/**
+ * Wait for a condition on the real event loop, so an asynchronous post chain
+ * settles without a fixed sleep.
+ *
+ * @param {() => boolean} check
+ * @param {string} description
+ * @returns {Promise<void>}
+ */
+async function waitFor(check, description) {
+    const deadline = Date.now() + 2000;
+    while (!check()) {
+        if (Date.now() > deadline) {
+            assert.fail(`timed out waiting for ${description}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+}
+
+/**
+ * Wait until a value stops changing, so an asynchronous post chain has finished
+ * before a count is asserted.
+ *
+ * @param {() => number} read
+ * @param {string} description
+ * @returns {Promise<void>}
+ */
+async function waitForStable(read, description) {
+    const settleMs = 25;
+    const deadline = Date.now() + 2000;
+    let last = read();
+    let stableSince = Date.now();
+    while (Date.now() - stableSince < settleMs) {
+        if (Date.now() > deadline) {
+            assert.fail(`timed out waiting for ${description}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const value = read();
+        if (value !== last) {
+            last = value;
+            stableSince = Date.now();
+        }
+    }
+}
+
 function timedRecord(tag, intervalMinutes, extra = {}) {
     return { Index: "1", Tag: tag, Response: `Response ${tag}`, Timer: "Yes", IntervalMinutes: intervalMinutes, ...extra };
 }
@@ -518,6 +562,30 @@ test("an unusable zone warns once and falls back to elapsed time", async () => {
     scheduler.stop();
 });
 
+test("a resume in an unusable zone falls back to elapsed time", async () => {
+    let zone = "UTC";
+    const start = DateTime.fromObject({ year: 2026, month: 1, day: 1, hour: 0, minute: 0 }, { zone: "UTC" });
+    const { scheduler, timers, posted, warnings } = createScheduler({
+        zone: () => zone,
+        startWallMs: start.toMillis()
+    });
+    await scheduler.start([timedRecord("links", 60)]);
+
+    scheduler.pause();
+    timers.advance(60 * MINUTE_MS);
+    zone = "Not/AZone";
+    assert.equal(scheduler.reanchorWallSlots(), 0, "the paused slot cannot resolve");
+
+    scheduler.resume();
+    timers.advance(59 * MINUTE_MS);
+    assert.deepEqual(posted, [], "the stale slot does not fire on resume");
+    timers.advance(MINUTE_MS);
+    assert.deepEqual(posted, ["links"], "the entry still posts on elapsed time");
+    assert.equal(warnings.filter((warning) => warning.includes("unusable")).length, 1);
+
+    scheduler.stop();
+});
+
 test("a resume after a pause in retries restores the whole allowance", async () => {
     let live = false;
     const { scheduler, timers, posted, warnings } = createScheduler({ isLive: () => live });
@@ -562,6 +630,56 @@ test("near-simultaneous posts are spaced by the minimum gap", async () => {
 
     timers.advance(1);
     assert.deepEqual(posted, ["one", "two"]);
+
+    scheduler.stop();
+});
+
+test("the first arm shifts the delay by the jitter draw", async () => {
+    const { scheduler, timers, posted } = createScheduler({ random: () => 0.5 });
+
+    await scheduler.start([timedRecord("links", 10)]);
+    timers.advance(10 * MINUTE_MS + 29999);
+    assert.deepEqual(posted, [], "half of the one minute budget is still pending");
+
+    timers.advance(1);
+    assert.deepEqual(posted, ["links"], "the draw adds 30 seconds to the interval");
+
+    scheduler.stop();
+});
+
+test("a non-positive jitter budget arms the bare interval", async () => {
+    const { scheduler, timers, posted } = createScheduler({ random: () => 0.5, maxJitterMs: -1 });
+
+    await scheduler.start([timedRecord("links", 10)]);
+    timers.advance(10 * MINUTE_MS - 1);
+    assert.deepEqual(posted, [], "a negative budget must not pull the fire earlier");
+
+    timers.advance(1);
+    assert.deepEqual(posted, ["links"]);
+
+    scheduler.stop();
+});
+
+test("a rejecting post logs and the queue keeps draining", async () => {
+    const postedTags = [];
+    const { scheduler, timers, warnings } = createScheduler({
+        maxJitterMs: 0,
+        post: (tag) => {
+            postedTags.push(tag);
+            return tag === "one" ? Promise.reject(new Error("chat down")) : undefined;
+        }
+    });
+    await scheduler.start([timedRecord("one", 10), timedRecord("two", 10), timedRecord("three", 10)]);
+
+    timers.advance(10 * MINUTE_MS);
+    await waitFor(() => warnings.some((warning) => warning.includes('Failed to post "!one"')), "the failure log");
+    assert.deepEqual(postedTags, ["one"]);
+
+    timers.advance(GAP_MS);
+    await waitFor(() => postedTags.length === 2, "the next queued post");
+    timers.advance(GAP_MS);
+    await waitFor(() => postedTags.length === 3, "the last queued post");
+    assert.deepEqual(postedTags, ["one", "two", "three"], "the queue keeps draining after a rejection");
 
     scheduler.stop();
 });
@@ -757,7 +875,7 @@ test("a broadcaster !timeradd reaches chat with the command response", async () 
         assert.deepEqual(scheduler.list(), [{ tag: "links", intervalMinutes: 1 }]);
 
         timers.advance(MINUTE_MS);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await waitFor(() => sent.includes("Links here"), "the armed entry to post");
         assert.deepEqual(sent, ["Links here"], "the armed entry posts the stored response");
     } finally {
         scheduler.now = originalTiming.now;
@@ -881,7 +999,7 @@ test("a broadcaster !settimezone re-anchors the pending timer slot", async () =>
             notify: (message) => replies.push(message)
         });
         timers.advance(60 * MINUTE_MS);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await waitFor(() => sent.includes("Links here"), "the first timer post");
         assert.deepEqual(sent, ["Links here"]);
 
         await kiaraBot.handleChatMessage(broadcasterMessage("!settimezone Asia/Tokyo"), undefined, {
@@ -892,10 +1010,10 @@ test("a broadcaster !settimezone re-anchors the pending timer slot", async () =>
 
         const linksPosts = () => sent.filter((message) => message === "Links here");
         timers.advance(59 * MINUTE_MS);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await waitForStable(() => linksPosts().length, "the post count to settle");
         assert.equal(linksPosts().length, 1, "the old UTC slot must not fire");
         timers.advance(MINUTE_MS);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await waitForStable(() => linksPosts().length, "the re-anchored post to settle");
         assert.equal(linksPosts().length, 2);
 
         const local = DateTime.fromMillis(timers.wallNowMs(), { zone: "Asia/Tokyo" });
