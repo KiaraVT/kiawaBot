@@ -388,6 +388,8 @@ CI_JOB_NAMES = (
     "dependency-review",
 )
 DOC_PATH_IGNORES = ("'docs/**'", "'README.md'", "'CHANGELOG.md'")
+# Lowest coverage the gate may keep. Raising a value needs no test edit.
+COVERAGE_FLOORS = {"lines": 78, "branches": 76, "functions": 78}
 LABEL_GUARD = (
     "github.event_name != 'pull_request' ||\n"
     "      (github.event.action != 'labeled' && github.event.action != 'unlabeled')"
@@ -471,22 +473,32 @@ class CiPipelineContractsTestCase(unittest.TestCase):
         manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
         script = manifest["scripts"]["test:coverage"]
 
-        self.assertRegex(script, r"--test-coverage-lines=\d+")
-        self.assertRegex(script, r"--test-coverage-branches=\d+")
-        self.assertRegex(script, r"--test-coverage-functions=\d+")
+        for metric, floor in COVERAGE_FLOORS.items():
+            match = re.search(rf"--test-coverage-{metric}=(\d+)", script)
+            self.assertIsNotNone(match, f"--test-coverage-{metric} is missing")
+            self.assertGreaterEqual(
+                int(match.group(1)),
+                floor,
+                f"--test-coverage-{metric} must stay at or above {floor}",
+            )
 
     def test_runtime_pins_agree_between_local_and_ci(self) -> None:
         nvmrc = (self.repo_root / ".nvmrc").read_text(encoding="utf-8").strip()
-        self.assertEqual(self.content.count(f'node-version: "{nvmrc}"'), 2)
+        ci_versions = re.findall(r'node-version: "([^"]+)"', self.content)
+        self.assertTrue(ci_versions, "CI must set a node-version")
+
+        for version in ci_versions:
+            self.assertEqual(version, nvmrc)
 
         manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
-        minimum = re.fullmatch(r">=\s*(\d+)\.(\d+)\.(\d+)", manifest["engines"]["node"])
+        minimum = re.fullmatch(
+            r">=\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?",
+            manifest["engines"]["node"],
+        )
         self.assertIsNotNone(minimum, "engines.node must state a >= minimum")
 
-        self.assertLessEqual(
-            tuple(int(part) for part in minimum.groups()),
-            tuple(int(part) for part in nvmrc.split(".")),
-        )
+        bound = tuple(int(part) if part else 0 for part in minimum.groups())
+        self.assertLessEqual(bound, tuple(int(part) for part in nvmrc.split(".")))
 
     def test_python_tests_run_the_discovered_suite(self) -> None:
         self.assertIn(
