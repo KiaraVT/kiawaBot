@@ -45,6 +45,9 @@
     "compose:restart": "docker-compose restart"
   },
   "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "name": "kiara_bot",
   "version": "2.5.0",
   "main": "start.js",
