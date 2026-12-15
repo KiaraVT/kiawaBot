@@ -98,6 +98,28 @@ class CheckActionPinsTestCase(unittest.TestCase):
         )
         self.assertEqual(len(collect_violations(self.root)), 1)
 
+    def test_truncated_docker_digest_fails(self) -> None:
+        truncated = "sha256:" + "a" * 63
+        write_action_file(
+            self.root,
+            f"{WORKFLOW}/ci.yml",
+            f"jobs:\n  a:\n    steps:\n      - uses: docker://alpine@{truncated}\n",
+        )
+        violations = collect_violations(self.root)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("not a sha256 digest", violations[0].reason)
+
+    def test_non_sha_docker_digest_fails(self) -> None:
+        sha1 = "sha1:" + "a" * 40
+        write_action_file(
+            self.root,
+            f"{WORKFLOW}/ci.yml",
+            f"jobs:\n  a:\n    steps:\n      - uses: docker://alpine@{sha1}\n",
+        )
+        violations = collect_violations(self.root)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("not a sha256 digest", violations[0].reason)
+
     def test_quoted_value_with_version_comment_passes(self) -> None:
         write_action_file(
             self.root,
