@@ -1,0 +1,18 @@
+# Keep the build context to runtime inputs. The image installs its own
+# dependencies and creates its own /app/data directory.
+.git
+.github
+node_modules
+data
+logs
+coverage
+*.log
+.env
+.env.*
+tests
+site
+docs
+README.md
+DOCKER.md
+CHANGELOG.md
+AGENTS.md
