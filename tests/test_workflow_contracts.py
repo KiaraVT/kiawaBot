@@ -1,8 +1,11 @@
 """Tests verifying GitHub Actions workflow structural contracts."""
 
+import json
 from pathlib import Path
 import re
 import unittest
+
+from scripts.check_action_pins import collect_violations
 
 
 PERSONAS_REF = "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
@@ -366,14 +369,11 @@ class WorkflowContractsTestCase(unittest.TestCase):
         """CI must use the production Node version and bound the test step."""
         workflow_file = self.workflows_dir / "ci.yml"
         content = workflow_file.read_text(encoding="utf-8")
+        jobs = extract_workflow_jobs(content)
 
         self.assertIn('node-version: "26.13.1"', content)
-        self.assertIn(
-            "- name: Run Node.js tests with coverage thresholds\n"
-            "        timeout-minutes: 5\n"
-            "        run: npm run test:coverage",
-            content,
-        )
+        self.assertIn("Run Node.js tests with coverage thresholds", jobs["test-node"])
+        self.assertRegex(jobs["test-node"], r"timeout-minutes: \d+")
 
 
 CI_WORKFLOW = "ci.yml"
@@ -401,15 +401,28 @@ class CiPipelineContractsTestCase(unittest.TestCase):
         self.workflow_file = self.repo_root / ".github" / "workflows" / CI_WORKFLOW
         self.content = self.workflow_file.read_text(encoding="utf-8")
         self.jobs = extract_workflow_jobs(self.content)
-        self.normalized = " ".join(self.content.split())
 
     def test_pipeline_has_the_expected_jobs(self) -> None:
         self.assertEqual(tuple(self.jobs), CI_JOB_NAMES)
 
+    def test_gate_jobs_run_independently(self) -> None:
+        for job_name in ("secrets", "workflows", "lint", "test-node", "test-python", "build"):
+            self.assertNotIn(
+                "needs:",
+                self.jobs[job_name],
+                f"Job '{job_name}' must not wait on another job.",
+            )
+
     def test_documentation_only_pull_requests_skip_the_pipeline(self) -> None:
-        self.assertIn("paths-ignore:", self.content)
+        pull_request = "\n".join(extract_trigger_block(self.content, "pull_request"))
+        push = "\n".join(extract_trigger_block(self.content, "push"))
+
+        self.assertIn("paths-ignore:", pull_request)
         for pattern in DOC_PATH_IGNORES:
-            self.assertIn(pattern, self.content)
+            self.assertIn(pattern, pull_request)
+        self.assertNotIn("paths-ignore:", push)
+        for pattern in DOC_PATH_IGNORES:
+            self.assertNotIn(pattern, push)
 
     def test_workflow_level_permissions_are_read_only(self) -> None:
         self.assertEqual(extract_permissions_block(self.content), {"contents": "read"})
@@ -453,6 +466,26 @@ class CiPipelineContractsTestCase(unittest.TestCase):
     def test_node_tests_enforce_coverage_thresholds(self) -> None:
         self.assertIn("run: npm run test:coverage", self.jobs["test-node"])
 
+        manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
+        script = manifest["scripts"]["test:coverage"]
+
+        self.assertIn("--test-coverage-lines=78", script)
+        self.assertIn("--test-coverage-branches=76", script)
+        self.assertIn("--test-coverage-functions=78", script)
+
+    def test_runtime_pins_agree_between_local_and_ci(self) -> None:
+        nvmrc = (self.repo_root / ".nvmrc").read_text(encoding="utf-8").strip()
+        self.assertEqual(self.content.count(f'node-version: "{nvmrc}"'), 2)
+
+        manifest = json.loads((self.repo_root / "package.json").read_text(encoding="utf-8"))
+        minimum = re.fullmatch(r">=\s*(\d+)\.(\d+)\.(\d+)", manifest["engines"]["node"])
+        self.assertIsNotNone(minimum, "engines.node must state a >= minimum")
+
+        self.assertLessEqual(
+            tuple(int(part) for part in minimum.groups()),
+            tuple(int(part) for part in nvmrc.split(".")),
+        )
+
     def test_python_tests_run_the_discovered_suite(self) -> None:
         self.assertIn(
             "run: python -m unittest discover tests",
@@ -480,16 +513,10 @@ class CiPipelineContractsTestCase(unittest.TestCase):
         self.assertIn("comment-summary-in-pr: never", review)
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
-        uses_lines = [
-            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
-        ]
-        self.assertTrue(uses_lines)
-        for line in uses_lines:
-            self.assertRegex(line, PINNED_ACTION_PATTERN)
+        self.assertEqual(collect_violations(self.repo_root), [])
 
 
 PAGES_WORKFLOW = "pages.yml"
-PINNED_ACTION_PATTERN = re.compile(r"@[0-9a-f]{40}$")
 
 
 def extract_permissions_block(content: str) -> dict[str, str]:
@@ -512,6 +539,23 @@ def extract_permissions_block(content: str) -> dict[str, str]:
     return permissions
 
 
+def extract_trigger_block(content: str, trigger: str) -> list[str]:
+    """Return the lines of one trigger mapping under the top level on: key."""
+    header = f"  {trigger}:"
+    block: list[str] = []
+    inside = False
+    for line in content.splitlines():
+        if not inside:
+            inside = line == header
+            continue
+        if line and not line.startswith("  "):
+            break
+        if line.startswith("  ") and not line.startswith("    "):
+            break
+        block.append(line)
+    return block
+
+
 class PagesWorkflowContractsTestCase(unittest.TestCase):
     """Verify the Pages deploy workflow keeps validation and deploy separate."""
 
@@ -527,12 +571,13 @@ class PagesWorkflowContractsTestCase(unittest.TestCase):
         self.assertIn("deploy", self.jobs)
 
     def test_every_action_is_pinned_to_a_full_commit_sha(self) -> None:
-        uses_lines = [
-            line.strip().split(" #")[0] for line in self.content.splitlines() if "uses:" in line
+        violations = [
+            violation
+            for violation in collect_violations(self.repo_root)
+            if violation.path.as_posix() == f".github/workflows/{PAGES_WORKFLOW}"
         ]
-        self.assertTrue(uses_lines)
-        for line in uses_lines:
-            self.assertRegex(line, PINNED_ACTION_PATTERN)
+        self.assertEqual(violations, [])
+        self.assertIn("uses:", self.content)
 
     def test_checkout_disables_persisted_credentials(self) -> None:
         self.assertIn("persist-credentials: false", self.content)

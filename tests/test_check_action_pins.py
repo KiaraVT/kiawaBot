@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from scripts import check_action_pins
 from scripts.check_action_pins import collect_violations, main
 
 FULL_SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -121,14 +125,65 @@ class CheckActionPinsTestCase(unittest.TestCase):
         )
         self.assertEqual(len(collect_violations(self.root)), 1)
 
-    def test_main_reports_failure_and_success(self) -> None:
+    def test_alternate_workflow_extension_is_scanned(self) -> None:
+        for name in ("ci.yml", "ci.yaml"):
+            write_action_file(
+                self.root,
+                f"{WORKFLOW}/{name}",
+                "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n",
+            )
+        scanned = {violation.path.name for violation in collect_violations(self.root)}
+        self.assertEqual(scanned, {"ci.yml", "ci.yaml"})
+
+    def test_alternate_composite_file_name_is_scanned(self) -> None:
+        for name in ("action.yml", "action.yaml"):
+            write_action_file(
+                self.root,
+                f"{COMPOSITE}/{name}",
+                "runs:\n  steps:\n    - uses: actions/checkout@v4\n",
+            )
+        scanned = {violation.path.name for violation in collect_violations(self.root)}
+        self.assertEqual(scanned, {"action.yml", "action.yaml"})
+
+    def test_main_annotates_the_offending_reference(self) -> None:
         write_action_file(
             self.root,
             f"{WORKFLOW}/ci.yml",
             "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n",
         )
-        self.assertEqual(main(self.root), 1)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            exit_code = main(self.root)
 
+        self.assertEqual(exit_code, 1)
+        self.assertIn("file=.github/workflows/ci.yml,line=4", stdout.getvalue())
+        self.assertIn("revision is not a full 40-character commit SHA", stdout.getvalue())
+        self.assertIn(
+            "FAILED: 1 action reference(s) are not pinned",
+            stderr.getvalue(),
+        )
+
+    def test_main_without_an_argument_scans_the_module_repository_root(self) -> None:
+        write_action_file(
+            self.root,
+            f"{WORKFLOW}/ci.yml",
+            "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n",
+        )
+        scripts_directory = self.root / "scripts"
+        scripts_directory.mkdir()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        module_file = str(scripts_directory / "check_action_pins.py")
+
+        with mock.patch.object(check_action_pins, "__file__", module_file):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                exit_code = main()
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("file=.github/workflows/ci.yml,line=4", stdout.getvalue())
+
+    def test_main_passes_a_clean_tree(self) -> None:
         write_action_file(
             self.root,
             f"{WORKFLOW}/ci.yml",
