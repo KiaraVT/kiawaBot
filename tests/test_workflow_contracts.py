@@ -484,7 +484,7 @@ class CiPipelineContractsTestCase(unittest.TestCase):
 
     def test_runtime_pins_agree_between_local_and_ci(self) -> None:
         nvmrc = (self.repo_root / ".nvmrc").read_text(encoding="utf-8").strip()
-        ci_versions = re.findall(r'node-version: "([^"]+)"', self.content)
+        ci_versions = re.findall(r'node-version:\s*"?([^"\s]+)"?', self.content)
         self.assertTrue(ci_versions, "CI must set a node-version")
 
         for version in ci_versions:
