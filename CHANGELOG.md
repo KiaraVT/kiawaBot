@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Moved the overlay port to `webserver/ports.js` and injected it into the overlay page as the dashboard serves it, so the listener and every OBS source cannot drift apart. A page opened directly as a file falls back to loopback on the default overlay port. A plain HTTP request to the overlay port is answered with `426 Upgrade Required`.
 
 ### Security
+- Bumped the transitive development dependency `semver` from 7.7.3 to 7.8.6. The release fixes a regular expression denial of service in range parsing (`GHSA-rfgr-cjwv-66j6`). Only `nodemon` and its update notifier use the package.
 - Restricted the overlay WebSocket upgrade to an Origin allowlist. The default list accepts the loopback dashboard origins and the `null` origin sent by local file sources. `OVERLAY_ALLOWED_ORIGINS` replaces the list, `*` disables the check and accepts every origin, and an empty value rejects every browser page. A foreign origin is answered with `403 Forbidden`, the refused origin is logged, and the refusal socket is dropped after five seconds. Repeats of one refused origin are logged once per minute. A client that sends no Origin header is still accepted, so the allowlist constrains browser pages rather than authenticating clients.
 
 ## [2.5.0] - 2026-12-09
