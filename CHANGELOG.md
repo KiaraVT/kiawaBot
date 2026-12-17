@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `jsdom` 31.3.0 as a devDependency so the overlay test can render `webserver/www/chatwidget.html` and assert that a chat message reaches the page.
 
 ### Fixed
+- `!so` now posts a shoutout without the category when Twitch finds the user but returns no channel info. Previously the command failed and chat got no reply.
 - Kept a `!settimezone` re-anchor effective while event mode holds the timers. A paused slot is rebuilt in the new zone and armed on resume, and wall-anchored entries resume on their stored slot instead of a fresh interval.
 - Kept the wall anchor when a zone is unusable at arm time, so an entry returns to a wall-clock slot once the zone resolves instead of staying on elapsed time.
 - Kept one post per local hour for wall-anchored timed intervals across a fall-back transition. The local label now wins over the elapsed count, so the repeated hour fires once and a spring-forward hour fires once. `!settimezone` re-anchors pending slots to the new zone.

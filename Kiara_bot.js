@@ -3021,8 +3021,12 @@ async function messageHandler(tags, options = {}) {
                         //use the user id to get the game name if their last streamed game
                         const broadcast_info = await getChannelInfo(userID);
                         //const broadcast_info= await axios.get('https://api.twitch.tv/helix/channels?broadcaster_id=37055465', axiosConfig);
-                        const category = broadcast_info[0].game_name;
-                        postMessage(botID, `join us in following @${user_Name}! they were recently streaming ${category}, over at twitch.tv/${user_Name} that's neat! kiawaCheer`);
+                        if (broadcast_info[0]) {
+                            const category = broadcast_info[0].game_name;
+                            postMessage(botID, `join us in following @${user_Name}! they were recently streaming ${category}, over at twitch.tv/${user_Name} that's neat! kiawaCheer`);
+                        } else {
+                            postMessage(botID, `join us in following @${user_Name} over at twitch.tv/${user_Name} that's neat! kiawaCheer`);
+                        }
                     }
                 }
             }
