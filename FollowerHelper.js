@@ -13,7 +13,7 @@ const SYNC_MAX_RETRIES = 3;
 // The shared backoff doubles before the first wait, so this gives 1, 2, and 4 seconds.
 const SYNC_RETRY_BASE_DELAY_MS = 500;
 const JSON_OPTIONS = { spaces: 2, EOL: "\n" };
-const LEAP_SECOND_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}):60(?:\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
+const LEAP_SECOND_PATTERN = /^(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}):60(?:\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
 const ISO_SECOND_LENGTH = "2026-12-16T12:00:00".length;
 
 /**

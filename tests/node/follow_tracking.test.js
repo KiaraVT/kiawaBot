@@ -332,12 +332,13 @@ test("leap seconds are clamped in live follows, Twitch pages, and stored files",
     assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped, 4: clamped });
 });
 
-test("leap seconds accept padding and a lowercase zone like other times", () => {
+test("leap seconds accept padding and lowercase letters like other times", () => {
     const clamped = "2016-12-31T23:59:59.999Z";
     const { helper, read } = createHarness({ stored: '{"1":" 2016-12-31T23:59:60Z "}' });
     helper.recordFollow("2", " 2016-12-31T23:59:60Z ");
     helper.recordFollow("3", "2016-12-31T23:59:60z");
-    assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped });
+    helper.recordFollow("4", "2016-12-31t23:59:60Z");
+    assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped, 4: clamped });
 });
 
 test("a future sync time is reported as a clock problem and replaced by a full sync", async () => {
