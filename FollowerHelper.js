@@ -3,7 +3,7 @@ import jsonfile from "jsonfile";
 import { formatAxiosError } from "./errorUtils.js";
 import { replaceJsonFileWithQuarantine, writeJsonFileAtomicSync } from "./fileUtils.js";
 import { executeWithBackoff } from "./pipelineUtils.js";
-import { parseIsoDateTime } from "./timeUtils.js";
+import { getUtcNowIsoString, parseIsoDateTime } from "./timeUtils.js";
 
 export const FOLLOWER_SCOPE = "moderator:read:followers";
 export const FOLLOWER_PAGE_SIZE = 100;
@@ -13,17 +13,45 @@ const SYNC_MAX_RETRIES = 3;
 // The shared backoff doubles before the first wait, so this gives 1, 2, and 4 seconds.
 const SYNC_RETRY_BASE_DELAY_MS = 500;
 const JSON_OPTIONS = { spaces: 2, EOL: "\n" };
+const LEAP_SECOND_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}):60(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const ISO_SECOND_LENGTH = "2026-12-16T12:00:00".length;
 
 /**
- * Normalize a follow time to whole UTC seconds, because follow events carry
- * fractions that the follower list omits.
+ * Normalize a follow time to UTC milliseconds. Luxon cannot represent a leap
+ * second, so 23:59:60 UTC becomes the last millisecond of that day.
  *
  * @param {unknown} followedAt
  * @returns {string | null} Null when the time is missing or invalid.
  */
 function normalizeFollowTime(followedAt) {
-    const followTime = parseIsoDateTime(followedAt);
-    return followTime ? followTime.startOf("second").toISO({ suppressMilliseconds: true }) : null;
+    const leapSecond = typeof followedAt === "string" ? LEAP_SECOND_PATTERN.exec(followedAt) : null;
+    if (!leapSecond) {
+        return parseIsoDateTime(followedAt)?.toISO() ?? null;
+    }
+    const clampedTime = parseIsoDateTime(`${leapSecond[1]}:59.999${leapSecond[2]}`);
+    const isLastMinuteOfDay = clampedTime?.hour === 23 && clampedTime.minute === 59;
+    return isLastMinuteOfDay ? clampedTime.toISO() : null;
+}
+
+/**
+ * Compare two normalized times by whole second.
+ *
+ * @param {string | undefined} storedTime
+ * @param {string} fetchedTime
+ * @returns {boolean}
+ */
+function isSameSecond(storedTime, fetchedTime) {
+    return storedTime?.slice(0, ISO_SECOND_LENGTH) === fetchedTime.slice(0, ISO_SECOND_LENGTH);
+}
+
+/**
+ * Determine whether a value is a plain JSON object.
+ *
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isJsonObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
@@ -46,21 +74,31 @@ function parseFollower(userId, followedAt) {
 }
 
 /**
- * Read the stored records into a map.
+ * Read the stored file. A flat map of user IDs to follow times is the earlier
+ * format, which has no sync time.
  *
  * @param {string} filePath
- * @returns {Map<string, string>}
+ * @returns {{followers: Map<string, string>, lastSyncAt: string | null}}
  */
-function readFollowers(filePath) {
+function readStore(filePath) {
     const stored = jsonfile.readFileSync(filePath);
-    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+    if (!isJsonObject(stored)) {
         throw new TypeError("Follower data must be an object");
     }
-    const entries = Object.entries(stored);
-    if (entries.some(([, followedAt]) => !parseIsoDateTime(followedAt))) {
+    const { lastSyncAt, followers: records } = Object.hasOwn(stored, "followers")
+        ? stored
+        : { lastSyncAt: null, followers: stored };
+    if (!isJsonObject(records)) {
+        throw new TypeError("Follower records must be an object");
+    }
+    if (lastSyncAt !== null && !parseIsoDateTime(lastSyncAt)) {
+        throw new TypeError("Follower data contains an invalid sync time");
+    }
+    const entries = Object.entries(records).map(([userId, followedAt]) => [userId, normalizeFollowTime(followedAt)]);
+    if (entries.some(([, followTime]) => followTime === null)) {
         throw new TypeError("Follower data contains an invalid follow time");
     }
-    return new Map(entries);
+    return { followers: new Map(entries), lastSyncAt };
 }
 
 /**
@@ -78,6 +116,7 @@ export function hasFollowerScope(validation) {
  */
 export class FollowerHelper {
     #followers = new Map();
+    #lastSyncAt = null;
     #isAvailable = false;
     // IDs followed since the last completed sync. The next fetched list can predate them.
     #liveUserIds = new Set();
@@ -89,6 +128,7 @@ export class FollowerHelper {
      * @param {Function} [dependencies.writeFile]
      * @param {Function} [dependencies.replaceFile]
      * @param {number} [dependencies.retryBaseDelayMs]
+     * @param {() => string} [dependencies.utcNow]
      * @param {{info: Function, warn: Function, error: Function}} [dependencies.logger]
      */
     constructor(filePath, dependencies) {
@@ -97,7 +137,17 @@ export class FollowerHelper {
         this.writeFile = dependencies.writeFile || writeJsonFileAtomicSync;
         this.replaceFile = dependencies.replaceFile || replaceJsonFileWithQuarantine;
         this.retryBaseDelayMs = dependencies.retryBaseDelayMs ?? SYNC_RETRY_BASE_DELAY_MS;
+        this.utcNow = dependencies.utcNow || getUtcNowIsoString;
         this.logger = dependencies.logger || console;
+    }
+
+    /**
+     * When the stored records last matched the full Twitch list.
+     *
+     * @returns {string | null} Null before the first full sync.
+     */
+    get lastSyncAt() {
+        return this.#lastSyncAt;
     }
 
     /**
@@ -108,21 +158,36 @@ export class FollowerHelper {
      */
     load() {
         this.#followers = new Map();
+        this.#lastSyncAt = null;
         this.#isAvailable = true;
-        if (!fs.existsSync(this.filePath)) {
+        if (fs.existsSync(this.filePath)) {
+            try {
+                const { followers, lastSyncAt } = readStore(this.filePath);
+                this.#followers = followers;
+                this.#lastSyncAt = lastSyncAt;
+            } catch (error) {
+                this.logger.warn("[Followers] Could not read the follower file. Setting it aside:", error.message);
+                this.#setAsideFile();
+            }
+        }
+        this.#logSyncAge();
+    }
+
+    #logSyncAge() {
+        if (this.#lastSyncAt === null) {
+            this.logger.info("[Followers] No full sync has been recorded.");
             return;
         }
-        try {
-            this.#followers = readFollowers(this.filePath);
-        } catch (error) {
-            this.logger.warn("[Followers] Could not read the follower file. Setting it aside:", error.message);
-            this.#setAsideFile();
-        }
+        const age = parseIsoDateTime(this.#lastSyncAt).toRelative({
+            base: parseIsoDateTime(this.utcNow()),
+            locale: "en"
+        });
+        this.logger.info(`[Followers] Last full sync: ${this.#lastSyncAt} (${age}).`);
     }
 
     #setAsideFile() {
         try {
-            this.replaceFile(this.filePath, {}, JSON_OPTIONS);
+            this.replaceFile(this.filePath, { lastSyncAt: null, followers: {} }, JSON_OPTIONS);
         } catch (error) {
             this.#isAvailable = false;
             this.logger.error(
@@ -145,7 +210,7 @@ export class FollowerHelper {
         }
         try {
             const follower = parseFollower(userId, followedAt);
-            this.#save(new Map(this.#followers).set(follower.userId, follower.followTime));
+            this.#save(new Map(this.#followers).set(follower.userId, follower.followTime), this.#lastSyncAt);
             this.#liveUserIds.add(follower.userId);
         } catch (error) {
             this.logger.error("[Followers] Could not record a follow; the next startup sync adds it:", error.message);
@@ -162,7 +227,7 @@ export class FollowerHelper {
             return false;
         }
         try {
-            const followerList = await executeWithBackoff(() => this.#fetchFollowerList(), {
+            const followerList = await executeWithBackoff((attempt) => this.#fetchSettledList(attempt), {
                 maxRetries: SYNC_MAX_RETRIES,
                 baseDelayMs: this.retryBaseDelayMs,
                 jitter: false,
@@ -185,15 +250,30 @@ export class FollowerHelper {
     }
 
     /**
+     * Read the full list, and retry while the total changes between pages. The
+     * last attempt returns the unsettled list, so new records are still saved.
+     *
+     * @param {number} attempt Zero-based attempt number.
+     * @returns {Promise<{fetched: Map<string, string>, total: number, isSettled: boolean}>}
+     */
+    async #fetchSettledList(attempt) {
+        const followerList = await this.#fetchFollowerList();
+        if (!followerList.isSettled && attempt < SYNC_MAX_RETRIES) {
+            throw new Error("The follower total changed between pages");
+        }
+        return followerList;
+    }
+
+    /**
      * Read every page of the follower list.
      *
-     * @returns {Promise<{fetched: Map<string, string>, total: number}>}
+     * @returns {Promise<{fetched: Map<string, string>, total: number, isSettled: boolean}>}
      */
     async #fetchFollowerList() {
         const fetched = new Map();
         const seenCursors = new Set();
+        const totals = [];
         let cursor;
-        let total;
         do {
             const response = await this.fetchPage(cursor);
             if (!Array.isArray(response?.data) || !Number.isInteger(response.total)) {
@@ -203,55 +283,61 @@ export class FollowerHelper {
                 const follower = parseFollower(record?.user_id, record?.followed_at);
                 fetched.set(follower.userId, follower.followTime);
             }
-            total = response.total;
+            totals.push(response.total);
             cursor = response.pagination?.cursor;
             if (seenCursors.has(cursor)) {
                 throw new Error("Twitch repeated a follower page");
             }
             seenCursors.add(cursor);
         } while (cursor);
-        return { fetched, total };
+        return { fetched, total: totals.at(-1), isSettled: new Set(totals).size === 1 };
     }
 
     /**
-     * Merge a complete fetch. Deletions need matching counts, because Twitch can
-     * return a short list when the token lacks access.
+     * Merge a complete fetch. Deletions need one steady total that matches the
+     * received count, because Twitch can return a short list when the token
+     * lacks access or followers change during the read.
      *
-     * @param {{fetched: Map<string, string>, total: number}} followerList
+     * @param {{fetched: Map<string, string>, total: number, isSettled: boolean}} followerList
      * @returns {void}
      */
-    #applyFollowerList({ fetched, total }) {
+    #applyFollowerList({ fetched, total, isSettled }) {
         const followers = new Map(this.#followers);
         for (const [userId, followTime] of fetched) {
-            if (!this.#liveUserIds.has(userId)) {
+            // The list has whole seconds, so a matching stored time is the more precise one.
+            if (!this.#liveUserIds.has(userId) && !isSameSecond(followers.get(userId), followTime)) {
                 followers.set(userId, followTime);
             }
         }
 
+        const isConfirmed = isSettled && fetched.size === total;
+        if (!isConfirmed) {
+            this.logger.warn(
+                `[Followers] Twitch returned ${fetched.size} followers, reported ${total}, and `
+                + `${isSettled ? "kept" : "changed"} the total between pages. No records were deleted.`
+            );
+            this.#save(followers, this.#lastSyncAt);
+            this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted 0.`);
+            return;
+        }
+
         const unfollowedIds = [...this.#followers.keys()]
             .filter((userId) => !fetched.has(userId) && !this.#liveUserIds.has(userId));
-        const canDelete = fetched.size === total;
-        if (canDelete) {
-            unfollowedIds.forEach((userId) => followers.delete(userId));
-        } else {
-            this.logger.warn(
-                `[Followers] Twitch reported ${total} followers but returned ${fetched.size}. No records were deleted.`
-            );
-        }
-        this.#save(followers);
-        this.logger.info(
-            `[Followers] Sync stored ${followers.size} followers and deleted ${canDelete ? unfollowedIds.length : 0}.`
-        );
+        unfollowedIds.forEach((userId) => followers.delete(userId));
+        this.#save(followers, this.utcNow());
+        this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted ${unfollowedIds.length}.`);
     }
 
     /**
      * Persist records before replacing the in-memory copy.
      *
      * @param {Map<string, string>} followers
+     * @param {string | null} lastSyncAt
      * @returns {void}
      */
-    #save(followers) {
-        this.writeFile(this.filePath, Object.fromEntries(followers), JSON_OPTIONS);
+    #save(followers, lastSyncAt) {
+        this.writeFile(this.filePath, { lastSyncAt, followers: Object.fromEntries(followers) }, JSON_OPTIONS);
+        this.#lastSyncAt = lastSyncAt;
         this.#followers = followers;
     }
 }

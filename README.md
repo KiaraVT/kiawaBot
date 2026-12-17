@@ -119,13 +119,29 @@ Set `TIMED_MESSAGES_ENABLED=false` to keep the bot running without timed posts. 
 
 ## Follow Tracking
 
-The bot keeps current followers in `data/followers.json`, as Twitch user IDs mapped to UTC follow times. It stores no names, and Git ignores the `data/` directory. No chat command reads the file.
+The bot keeps current followers in `data/followers.json`. It stores no names, and Git ignores the `data/` directory. No chat command reads the file.
+
+```json
+{
+  "lastSyncAt": "2026-12-16T12:00:00.000Z",
+  "followers": {
+    "1234567": "2024-09-11T12:00:00.000Z"
+  }
+}
+```
+
+- `followers` maps Twitch user IDs to UTC follow times.
+- Follow times have millisecond precision when a follow event supplied them. Times from the follower list have whole seconds, because Twitch provides no more. A sync keeps the stored milliseconds when both times fall in the same second.
+- A leap second, `23:59:60` UTC, is stored as `23:59:59.999`.
+- `lastSyncAt` is the last time the records matched the full Twitch list. It is `null` before the first full sync. The bot logs its age at startup.
 
 - Follow events add or update one record while the bot runs. They do not affect attendance streaks.
 - Each bot startup reads the full follower list from Twitch, adds missing records, and corrects follow times.
-- The startup sync deletes people who no longer follow only when the number of followers received matches the total Twitch reports. Otherwise it logs a warning and deletes nothing.
+- The startup sync deletes people who no longer follow only when every page reports the same total and that total matches the number of followers received. Otherwise it logs a warning, deletes nothing, and keeps the previous `lastSyncAt`.
+- A total that changes between pages restarts the sync, up to three times. If the total still changes, the bot saves the records without deleting anyone.
 - A failed sync retries up to three times, then logs the failure and waits for the next startup.
 - An unreadable file is renamed with a `.corrupted` suffix and rebuilt from Twitch.
+- A file in the earlier flat format, with user IDs at the top level, still loads. The next write converts it.
 - The broadcaster token needs `moderator:read:followers`. The bot logs a warning at startup when the token lacks it.
 
 ---

@@ -22,6 +22,7 @@ const kiaraBot = await import("../../Kiara_bot.js");
 const BROADCASTER_TOKEN = "synthetic-broadcaster-token";
 const BROADCASTER_AUTHORIZATION = `Bearer ${BROADCASTER_TOKEN}`;
 const originalGet = axios.get;
+const NOW = "2026-12-16T12:00:00.000Z";
 let storeCount = 0;
 
 after(() => {
@@ -33,12 +34,16 @@ afterEach(() => {
     axios.get = originalGet;
 });
 
+/** Build the stored file contents around a map of follow times. */
+const store = (followers, lastSyncAt = null) => ({ lastSyncAt, followers });
+const readJson = (filePath) => JSON.parse(fs.readFileSync(filePath, "utf8"));
+
 /** Build a helper on its own file with recorded logs and retry delays. */
-function createHarness({ stored, fetchPage, replaceFile, writeFile } = {}) {
+function createHarness({ stored, lastSyncAt, fetchPage, replaceFile, writeFile } = {}) {
     storeCount += 1;
     const filePath = path.join(TEMP_DIRECTORY, `followers-${storeCount}.json`);
     if (stored !== undefined) {
-        fs.writeFileSync(filePath, typeof stored === "string" ? stored : JSON.stringify(stored));
+        fs.writeFileSync(filePath, typeof stored === "string" ? stored : JSON.stringify(store(stored, lastSyncAt)));
     }
     const logs = [];
     const record = (...parts) => logs.push(parts.join(" "));
@@ -47,10 +52,11 @@ function createHarness({ stored, fetchPage, replaceFile, writeFile } = {}) {
         replaceFile,
         writeFile,
         retryBaseDelayMs: 0,
+        utcNow: () => NOW,
         logger: { info: record, warn: record, error: record }
     });
     helper.load();
-    return { helper, filePath, logs, read: () => JSON.parse(fs.readFileSync(filePath, "utf8")) };
+    return { helper, filePath, logs, read: () => readJson(filePath).followers };
 }
 
 const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
@@ -67,26 +73,31 @@ function mockTokens(t) {
 const follower = (userId, followedAt) => ({ user_id: userId, user_name: "Private Name", followed_at: followedAt });
 const page = (followers, total, cursor) => ({ data: followers, total, pagination: cursor ? { cursor } : {} });
 
-test("a live follow stores only the user ID and follow time", () => {
-    const { helper, read } = createHarness();
+test("a live follow stores only the user ID and follow time to the millisecond", () => {
+    const { helper, filePath } = createHarness();
     helper.recordFollow("1", "2026-12-16T12:00:00.123456789Z");
     helper.recordFollow("2", "2026-12-16T07:00:00-05:00");
-    assert.deepEqual(read(), { 1: "2026-12-16T12:00:00Z", 2: "2026-12-16T12:00:00Z" });
+    helper.recordFollow("3", "2026-12-15T23:30:00-05:00");
+    assert.deepEqual(readJson(filePath), store({
+        1: "2026-12-16T12:00:00.123Z",
+        2: "2026-12-16T12:00:00.000Z",
+        3: "2026-12-16T04:30:00.000Z"
+    }));
 });
 
 test("a repeat follow replaces the stored time", () => {
-    const { helper, read } = createHarness({ stored: { 1: "2020-01-01T00:00:00Z" } });
+    const { helper, read } = createHarness({ stored: { 1: "2020-01-01T00:00:00.000Z" } });
     helper.recordFollow("1", "2026-12-16T12:00:00Z");
-    assert.deepEqual(read(), { 1: "2026-12-16T12:00:00Z" });
+    assert.deepEqual(read(), { 1: "2026-12-16T12:00:00.000Z" });
 });
 
 test("an unusable live follow is logged without changing the file", () => {
-    const { helper, logs, read } = createHarness({ stored: { 1: "2020-01-01T00:00:00Z" } });
+    const { helper, logs, read } = createHarness({ stored: { 1: "2020-01-01T00:00:00.000Z" } });
     helper.recordFollow("", "2026-12-16T12:00:00Z");
     helper.recordFollow("2", "not-a-date");
     helper.recordFollow("3", undefined);
-    assert.equal(logs.length, 3);
-    assert.deepEqual(read(), { 1: "2020-01-01T00:00:00Z" });
+    assert.equal(logs.filter((line) => line.includes("Could not record a follow")).length, 3);
+    assert.deepEqual(read(), { 1: "2020-01-01T00:00:00.000Z" });
 });
 
 test("a failed live write is logged and does not throw", () => {
@@ -98,7 +109,7 @@ test("a failed live write is logged and does not throw", () => {
 test("the sync reads every page, corrects dates, and deletes unfollowers", async () => {
     const cursors = [];
     const { helper, read } = createHarness({
-        stored: { 1: "2020-01-01T00:00:00Z", 9: "2020-01-01T00:00:00Z" },
+        stored: { 1: "2020-01-01T00:00:00.000Z", 9: "2020-01-01T00:00:00.000Z" },
         fetchPage: async (cursor) => {
             cursors.push(cursor);
             return cursor
@@ -108,21 +119,21 @@ test("the sync reads every page, corrects dates, and deletes unfollowers", async
     });
     assert.equal(await helper.sync(), true);
     assert.deepEqual(cursors, [undefined, "next"]);
-    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z", 2: "2022-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z", 2: "2022-01-01T00:00:00.000Z" });
 });
 
 test("a count mismatch adds records but deletes none", async () => {
     const { helper, logs, read } = createHarness({
-        stored: { 9: "2020-01-01T00:00:00Z" },
+        stored: { 9: "2020-01-01T00:00:00.000Z" },
         fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 3)
     });
     assert.equal(await helper.sync(), true);
-    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z", 9: "2020-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z", 9: "2020-01-01T00:00:00.000Z" });
     assert.equal(logs.some((line) => line.includes("No records were deleted")), true);
 });
 
 test("an empty list with a nonzero total never wipes the store", async () => {
-    const stored = { 9: "2020-01-01T00:00:00Z" };
+    const stored = { 9: "2020-01-01T00:00:00.000Z" };
     const { helper, read } = createHarness({ stored, fetchPage: async () => page([], 50) });
     await helper.sync();
     assert.deepEqual(read(), stored);
@@ -130,7 +141,7 @@ test("an empty list with a nonzero total never wipes the store", async () => {
 
 test("a follow that arrives during the sync survives with its live time", async () => {
     const harness = createHarness({
-        stored: { 1: "2020-01-01T00:00:00Z" },
+        stored: { 1: "2020-01-01T00:00:00.000Z" },
         fetchPage: async () => {
             harness.helper.recordFollow("1", "2026-12-16T12:00:00Z");
             harness.helper.recordFollow("2", "2026-12-16T12:00:01Z");
@@ -139,9 +150,9 @@ test("a follow that arrives during the sync survives with its live time", async 
     });
     await harness.helper.sync();
     assert.deepEqual(harness.read(), {
-        1: "2026-12-16T12:00:00Z",
-        2: "2026-12-16T12:00:01Z",
-        3: "2021-01-01T00:00:00Z"
+        1: "2026-12-16T12:00:00.000Z",
+        2: "2026-12-16T12:00:01.000Z",
+        3: "2021-01-01T00:00:00.000Z"
     });
 });
 
@@ -151,7 +162,7 @@ test("a follow recorded between load and sync survives a list that predates it",
     });
     helper.recordFollow("2", "2026-12-16T12:00:00Z");
     await helper.sync();
-    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z", 2: "2026-12-16T12:00:00Z" });
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z", 2: "2026-12-16T12:00:00.000Z" });
 });
 
 test("a later sync can delete a follower recorded live before an earlier one", async () => {
@@ -161,13 +172,13 @@ test("a later sync can delete a follower recorded live before an earlier one", a
     helper.recordFollow("2", "2026-12-16T12:00:00Z");
     await helper.sync();
     await helper.sync();
-    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z" });
 });
 
 test("a failed write during the sync leaves the file and memory unchanged", async () => {
     let failWrites = true;
     const { helper, logs, read } = createHarness({
-        stored: { 9: "2020-01-01T00:00:00Z" },
+        stored: { 9: "2020-01-01T00:00:00.000Z" },
         fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1),
         writeFile: (...writeArguments) => {
             if (failWrites) {
@@ -178,11 +189,11 @@ test("a failed write during the sync leaves the file and memory unchanged", asyn
     });
     assert.equal(await helper.sync(), false);
     assert.equal(logs.some((line) => line.includes("Sync failed") && line.includes("disk full")), true);
-    assert.deepEqual(read(), { 9: "2020-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 9: "2020-01-01T00:00:00.000Z" });
 
     failWrites = false;
     helper.recordFollow("2", "2026-12-16T12:00:00Z");
-    assert.deepEqual(read(), { 2: "2026-12-16T12:00:00Z", 9: "2020-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 2: "2026-12-16T12:00:00.000Z", 9: "2020-01-01T00:00:00.000Z" });
 });
 
 test("sync retries wait exactly 1, 2, and 4 seconds", async (t) => {
@@ -211,7 +222,7 @@ test("sync retries wait exactly 1, 2, and 4 seconds", async (t) => {
 });
 
 test("a failing sync retries three times and keeps the stored records", async () => {
-    const stored = { 9: "2020-01-01T00:00:00Z" };
+    const stored = { 9: "2020-01-01T00:00:00.000Z" };
     const failures = [
         async () => { throw Object.assign(new Error("denied"), { response: { status: 401 } }); },
         async () => undefined,
@@ -247,13 +258,146 @@ test("a sync recovers when a retry succeeds", async () => {
         }
     });
     assert.equal(await helper.sync(), true);
-    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z" });
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z" });
+});
+
+test("a full sync records its time, exposes it, and logs its age at the next load", async () => {
+    const { helper, filePath, logs } = createHarness({
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1)
+    });
+    assert.equal(helper.lastSyncAt, null);
+    assert.equal(logs.some((line) => line.includes("No full sync has been recorded")), true);
+
+    await helper.sync();
+    assert.equal(helper.lastSyncAt, NOW);
+    assert.deepEqual(readJson(filePath), store({ 1: "2021-01-01T00:00:00.000Z" }, NOW));
+
+    const { helper: reloaded, logs: reloadLogs } = createHarness({
+        stored: {},
+        lastSyncAt: "2026-12-14T12:00:00.000Z"
+    });
+    assert.equal(reloaded.lastSyncAt, "2026-12-14T12:00:00.000Z");
+    assert.equal(reloadLogs.some((line) => line.includes("2026-12-14T12:00:00.000Z (2 days ago)")), true);
+});
+
+test("live follows, partial syncs, and failed syncs keep the previous sync time", async () => {
+    const lastSyncAt = "2026-12-01T00:00:00.000Z";
+    const responses = [
+        async () => page([follower("1", "2021-01-01T00:00:00Z")], 5),
+        async () => { throw new Error("network down"); }
+    ];
+    for (const fetchPage of responses) {
+        const { helper, filePath } = createHarness({ stored: {}, lastSyncAt, fetchPage });
+        helper.recordFollow("2", "2026-12-16T12:00:00Z");
+        await helper.sync();
+        assert.equal(helper.lastSyncAt, lastSyncAt);
+        assert.equal(readJson(filePath).lastSyncAt, lastSyncAt);
+    }
+});
+
+test("a flat file loads without a sync time and converts at the next write", () => {
+    const flat = '{"1":"2020-01-01T00:00:00Z"}';
+    const { helper, filePath } = createHarness({ stored: flat });
+    assert.equal(helper.lastSyncAt, null);
+    assert.equal(fs.readFileSync(filePath, "utf8"), flat);
+    helper.recordFollow("2", "2026-12-16T12:00:00Z");
+    assert.deepEqual(readJson(filePath), store({
+        1: "2020-01-01T00:00:00.000Z",
+        2: "2026-12-16T12:00:00.000Z"
+    }));
+});
+
+test("the sync keeps stored milliseconds only when the list shows the same second", async () => {
+    const { helper, read } = createHarness({
+        stored: { 1: "2021-01-01T00:00:00.123Z", 2: "2021-01-01T00:00:00.123Z" },
+        fetchPage: async () => page([
+            follower("1", "2021-01-01T00:00:00Z"),
+            follower("2", "2021-01-01T00:00:01Z")
+        ], 2)
+    });
+    await helper.sync();
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.123Z", 2: "2021-01-01T00:00:01.000Z" });
+});
+
+test("leap seconds are clamped in live follows, Twitch pages, and stored files", async () => {
+    const clamped = "2016-12-31T23:59:59.999Z";
+    const { helper, read } = createHarness({
+        stored: '{"1":"2016-12-31T23:59:60Z"}',
+        fetchPage: async () => page(["1", "2", "3", "4"].map((id) => follower(id, "2016-12-31T23:59:60Z")), 4)
+    });
+    helper.recordFollow("2", "2016-12-31T23:59:60.5Z");
+    helper.recordFollow("3", "2016-12-31T18:59:60-05:00");
+    assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped });
+    assert.equal(await helper.sync(), true);
+    assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped, 4: clamped });
+});
+
+test("a :60 time outside a real leap second is rejected", () => {
+    const { helper, filePath, logs } = createHarness();
+    const errorsBefore = logs.length;
+    helper.recordFollow("1", "2026-12-16T12:30:60Z");
+    helper.recordFollow("2", "2016-12-31T23:59:60-05:00");
+    assert.equal(logs.length - errorsBefore, 2);
+    assert.equal(fs.existsSync(filePath), false);
+});
+
+test("a total that changes between pages retries, then saves without deleting", async () => {
+    let walks = 0;
+    const { helper, filePath, logs } = createHarness({
+        stored: { 9: "2020-01-01T00:00:00.000Z" },
+        // The last total equals the number received, so only the change reveals the shift.
+        fetchPage: async (cursor) => {
+            walks += cursor ? 0 : 1;
+            return cursor
+                ? page([follower("2", "2022-01-01T00:00:00Z")], 2)
+                : page([follower("1", "2021-01-01T00:00:00Z")], 3, "next");
+        }
+    });
+    assert.equal(await helper.sync(), true);
+    assert.equal(walks, 4);
+    assert.deepEqual(readJson(filePath), store({
+        1: "2021-01-01T00:00:00.000Z",
+        2: "2022-01-01T00:00:00.000Z",
+        9: "2020-01-01T00:00:00.000Z"
+    }));
+    assert.equal(logs.some((line) => line.includes("No records were deleted")), true);
+});
+
+test("a total that settles on a retry allows deletions", async () => {
+    let walks = 0;
+    const { helper, filePath } = createHarness({
+        stored: { 9: "2020-01-01T00:00:00.000Z" },
+        fetchPage: async (cursor) => {
+            walks += cursor ? 0 : 1;
+            return cursor
+                ? page([follower("2", "2022-01-01T00:00:00Z")], 2)
+                : page([follower("1", "2021-01-01T00:00:00Z")], walks === 1 ? 3 : 2, "next");
+        }
+    });
+    await helper.sync();
+    assert.equal(walks, 2);
+    assert.deepEqual(readJson(filePath), store({
+        1: "2021-01-01T00:00:00.000Z",
+        2: "2022-01-01T00:00:00.000Z"
+    }, NOW));
 });
 
 test("an unreadable file is set aside and replaced", () => {
-    for (const stored of ["{invalid", "[]", "null", '{"1":5}', '{"1":"not-a-date"}']) {
-        const { filePath, read } = createHarness({ stored });
-        assert.deepEqual(read(), {});
+    const unreadable = [
+        "{invalid",
+        "[]",
+        "null",
+        '{"1":5}',
+        '{"1":"not-a-date"}',
+        '{"1":"2026-12-16T12:30:60Z"}',
+        '{"lastSyncAt":null,"followers":[]}',
+        '{"lastSyncAt":null,"followers":null}',
+        '{"lastSyncAt":"not-a-date","followers":{}}',
+        '{"followers":{}}'
+    ];
+    for (const stored of unreadable) {
+        const { filePath } = createHarness({ stored });
+        assert.deepEqual(readJson(filePath), store({}));
         const prefix = `${path.basename(filePath)}.corrupted.`;
         const asideName = fs.readdirSync(TEMP_DIRECTORY).find((name) => name.startsWith(prefix));
         assert.equal(fs.readFileSync(path.join(TEMP_DIRECTORY, asideName), "utf8"), stored);
@@ -314,9 +458,9 @@ test("the bot sync requests follower pages through the broadcaster token", async
         }
         assert.equal(config.timeout, FOLLOWER_REQUEST_TIMEOUT_MS);
         assert.equal(FOLLOWER_REQUEST_TIMEOUT_MS, 10000);
-        assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
-            1: "2021-01-01T00:00:00Z",
-            2: "2022-01-01T00:00:00Z"
+        assert.deepEqual(readJson(followerHelper.filePath).followers, {
+            1: "2021-01-01T00:00:00.000Z",
+            2: "2022-01-01T00:00:00.000Z"
         });
     } finally {
         followerHelper.filePath = originalPath;
@@ -379,13 +523,13 @@ test("startup loads the store, checks the permission, and syncs once", async (t)
         return { data: { data: [] } };
     };
     followerHelper.filePath = path.join(TEMP_DIRECTORY, "startup-followers.json");
-    fs.writeFileSync(followerHelper.filePath, JSON.stringify({ 9: "2020-01-01T00:00:00Z" }));
+    fs.writeFileSync(followerHelper.filePath, JSON.stringify({ 9: "2020-01-01T00:00:00.000Z" }));
     try {
         await startBot({ autoStartListener: false, setIntervalFn: () => null, clearIntervalFn: () => {} });
         await flushPromises();
-        assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
-            1: "2021-01-01T00:00:00Z",
-            9: "2020-01-01T00:00:00Z"
+        assert.deepEqual(readJson(followerHelper.filePath).followers, {
+            1: "2021-01-01T00:00:00.000Z",
+            9: "2020-01-01T00:00:00.000Z"
         });
         assert.equal(warnings.some((line) => line.includes("lacks moderator:read:followers")), true);
 
@@ -450,8 +594,8 @@ test("the bot subscribes to version 2 follow events, stores them, and repairs at
             { user_id: "7", user_name: "Private Name", followed_at: "2026-12-16T12:00:00.5Z" },
             { type: "channel.follow" }
         );
-        assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
-            7: "2026-12-16T12:00:00Z"
+        assert.deepEqual(readJson(followerHelper.filePath).followers, {
+            7: "2026-12-16T12:00:00.500Z"
         });
         await flushPromises();
         assert.equal(requestCount, 0, "a follow must not start the streak update, which requests stream status");
