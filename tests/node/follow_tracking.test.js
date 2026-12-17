@@ -108,7 +108,7 @@ test("a failed live write is logged and does not throw", () => {
 
 test("the sync reads every page, corrects dates, and deletes unfollowers", async () => {
     const cursors = [];
-    const { helper, read } = createHarness({
+    const { helper, logs, read } = createHarness({
         stored: { 1: "2020-01-01T00:00:00.000Z", 9: "2020-01-01T00:00:00.000Z" },
         fetchPage: async (cursor) => {
             cursors.push(cursor);
@@ -119,6 +119,7 @@ test("the sync reads every page, corrects dates, and deletes unfollowers", async
     });
     assert.equal(await helper.sync(), true);
     assert.deepEqual(cursors, [undefined, "next"]);
+    assert.equal(logs.includes("[Followers] Sync stored 2 followers and deleted 1."), true);
     assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z", 2: "2022-01-01T00:00:00.000Z" });
 });
 
@@ -129,7 +130,7 @@ test("a count mismatch adds records but deletes none", async () => {
     });
     assert.equal(await helper.sync(), true);
     assert.deepEqual(read(), { 1: "2021-01-01T00:00:00.000Z", 9: "2020-01-01T00:00:00.000Z" });
-    assert.equal(logs.some((line) => line.includes("No records were deleted")), true);
+    assert.equal(logs.some((line) => line.includes("kept the total between pages. No records were deleted.")), true);
 });
 
 test("an empty list with a nonzero total never wipes the store", async () => {
@@ -401,7 +402,7 @@ test("a total that changes between pages retries, then saves without deleting", 
         2: "2022-01-01T00:00:00.000Z",
         9: "2020-01-01T00:00:00.000Z"
     }));
-    assert.equal(logs.some((line) => line.includes("No records were deleted")), true);
+    assert.equal(logs.some((line) => line.includes("changed the total between pages. No records were deleted.")), true);
 });
 
 test("a total that settles on a retry allows deletions", async () => {
