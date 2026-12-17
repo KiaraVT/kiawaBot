@@ -3060,7 +3060,7 @@ async function messageHandler(tags, options = {}) {
                         const broadcast_info = await getChannelInfo(userID);
                         //const broadcast_info= await axios.get('https://api.twitch.tv/helix/channels?broadcaster_id=37055465', axiosConfig);
                         const category = broadcast_info?.[0]?.game_name;
-                        const categoryText = category ? `! they were recently streaming ${category},` : "";
+                        const categoryText = category?.trim() ? `! they were recently streaming ${category},` : "";
                         postMessage(botID, `join us in following @${user_Name}${categoryText} over at twitch.tv/${user_Name} that's neat! kiawaCheer`);
                     }
                 }
