@@ -79,7 +79,7 @@ export function hasFollowerScope(validation) {
 export class FollowerHelper {
     #followers = new Map();
     #isAvailable = false;
-    // IDs followed while a sync runs. The fetched list can predate them.
+    // IDs followed since the last completed sync. The next fetched list can predate them.
     #liveUserIds = new Set();
 
     /**
@@ -161,7 +161,6 @@ export class FollowerHelper {
         if (!this.#isAvailable) {
             return false;
         }
-        this.#liveUserIds.clear();
         try {
             const followerList = await executeWithBackoff(() => this.#fetchFollowerList(), {
                 maxRetries: SYNC_MAX_RETRIES,
@@ -174,6 +173,7 @@ export class FollowerHelper {
                 )
             });
             this.#applyFollowerList(followerList);
+            this.#liveUserIds.clear();
             return true;
         } catch (error) {
             this.logger.error(

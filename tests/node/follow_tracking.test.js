@@ -15,8 +15,12 @@ process.env.AUTO_START_AUTH_LISTENER = "false";
 process.env.EVENT_MODE_PATH = path.join(TEMP_DIRECTORY, "eventMode.json");
 
 const { FOLLOWER_REQUEST_TIMEOUT_MS, FollowerHelper, hasFollowerScope } = await import("../../FollowerHelper.js");
+const { default: IncentiveHelper } = await import("../../IncentiveHelper.js");
+const { writeJsonFileAtomicSync } = await import("../../fileUtils.js");
 const kiaraBot = await import("../../Kiara_bot.js");
 
+const BROADCASTER_TOKEN = "synthetic-broadcaster-token";
+const BROADCASTER_AUTHORIZATION = `Bearer ${BROADCASTER_TOKEN}`;
 const originalGet = axios.get;
 let storeCount = 0;
 
@@ -47,6 +51,17 @@ function createHarness({ stored, fetchPage, replaceFile, writeFile } = {}) {
     });
     helper.load();
     return { helper, filePath, logs, read: () => JSON.parse(fs.readFileSync(filePath, "utf8")) };
+}
+
+const flushPromises = () => new Promise((resolve) => setImmediate(resolve));
+
+/** Give each account its own token, so a request with the wrong one is visible. */
+function mockTokens(t) {
+    const tokens = new Map([
+        ["twitchBroadcaster.access_token", BROADCASTER_TOKEN],
+        ["twitchBot.access_token", "synthetic-bot-token"]
+    ]);
+    t.mock.method(kiaraBot.authPipeline.authData, "read", (field) => tokens.get(field));
 }
 
 const follower = (userId, followedAt) => ({ user_id: userId, user_name: "Private Name", followed_at: followedAt });
@@ -130,6 +145,71 @@ test("a follow that arrives during the sync survives with its live time", async 
     });
 });
 
+test("a follow recorded between load and sync survives a list that predates it", async () => {
+    const { helper, read } = createHarness({
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1)
+    });
+    helper.recordFollow("2", "2026-12-16T12:00:00Z");
+    await helper.sync();
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z", 2: "2026-12-16T12:00:00Z" });
+});
+
+test("a later sync can delete a follower recorded live before an earlier one", async () => {
+    const { helper, read } = createHarness({
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1)
+    });
+    helper.recordFollow("2", "2026-12-16T12:00:00Z");
+    await helper.sync();
+    await helper.sync();
+    assert.deepEqual(read(), { 1: "2021-01-01T00:00:00Z" });
+});
+
+test("a failed write during the sync leaves the file and memory unchanged", async () => {
+    let failWrites = true;
+    const { helper, logs, read } = createHarness({
+        stored: { 9: "2020-01-01T00:00:00Z" },
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1),
+        writeFile: (...writeArguments) => {
+            if (failWrites) {
+                throw new Error("disk full");
+            }
+            writeJsonFileAtomicSync(...writeArguments);
+        }
+    });
+    assert.equal(await helper.sync(), false);
+    assert.equal(logs.some((line) => line.includes("Sync failed") && line.includes("disk full")), true);
+    assert.deepEqual(read(), { 9: "2020-01-01T00:00:00Z" });
+
+    failWrites = false;
+    helper.recordFollow("2", "2026-12-16T12:00:00Z");
+    assert.deepEqual(read(), { 2: "2026-12-16T12:00:00Z", 9: "2020-01-01T00:00:00Z" });
+});
+
+test("sync retries wait exactly 1, 2, and 4 seconds", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(Math, "random", () => 0);
+    let attempts = 0;
+    const helper = new FollowerHelper(path.join(TEMP_DIRECTORY, "cadence.json"), {
+        fetchPage: async () => {
+            attempts += 1;
+            throw new Error("network down");
+        },
+        logger: { info() {}, warn() {}, error() {} }
+    });
+    helper.load();
+    const syncResult = helper.sync();
+    for (const [i, delayMs] of [1000, 2000, 4000].entries()) {
+        await flushPromises();
+        t.mock.timers.tick(delayMs - 1);
+        await flushPromises();
+        assert.equal(attempts, i + 1, `no retry before ${delayMs}ms`);
+        t.mock.timers.tick(1);
+        await flushPromises();
+        assert.equal(attempts, i + 2, `retry at ${delayMs}ms`);
+    }
+    assert.equal(await syncResult, false);
+});
+
 test("a failing sync retries three times and keeps the stored records", async () => {
     const stored = { 9: "2020-01-01T00:00:00Z" };
     const failures = [
@@ -198,7 +278,8 @@ test("hasFollowerScope reads the validated scope list", () => {
     assert.equal(hasFollowerScope(undefined), false);
 });
 
-test("the bot sync requests follower pages through the broadcaster token", async () => {
+test("the bot sync requests follower pages through the broadcaster token", async (t) => {
+    mockTokens(t);
     const { followerHelper, authPipeline } = kiaraBot;
     const originalPath = followerHelper.filePath;
     const previousReady = authPipeline.broadcasterAuthReady;
@@ -224,6 +305,9 @@ test("the bot sync requests follower pages through the broadcaster token", async
         assert.equal(requestUrl.searchParams.get("first"), "100");
         assert.equal(requestUrl.searchParams.has("after"), false);
         assert.equal(second.requestUrl.searchParams.get("after"), "next");
+        for (const request of requests) {
+            assert.equal(request.config.headers.Authorization, BROADCASTER_AUTHORIZATION);
+        }
         assert.equal(config.timeout, FOLLOWER_REQUEST_TIMEOUT_MS);
         assert.equal(FOLLOWER_REQUEST_TIMEOUT_MS, 10000);
         assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
@@ -236,14 +320,20 @@ test("the bot sync requests follower pages through the broadcaster token", async
     }
 });
 
-test("the startup check warns when the follower permission is missing or unknown", async () => {
+test("the startup check warns when the follower permission is missing or unknown", async (t) => {
+    mockTokens(t);
+    const authorizations = [];
     const originalWarn = console.warn;
     const warnings = [];
     console.warn = (...parts) => warnings.push(parts.join(" "));
     try {
-        axios.get = async () => ({ data: { scopes: ["moderator:read:followers"] } });
+        axios.get = async (url, config) => {
+            authorizations.push(config.headers.Authorization);
+            return { data: { scopes: ["moderator:read:followers"] } };
+        };
         await kiaraBot.checkFollowerScope();
         assert.equal(warnings.length, 0);
+        assert.deepEqual(authorizations, [BROADCASTER_AUTHORIZATION]);
 
         axios.get = async () => ({ data: { scopes: ["bits:read"] } });
         await kiaraBot.checkFollowerScope();
@@ -258,8 +348,54 @@ test("the startup check warns when the follower permission is missing or unknown
     }
 });
 
-test("the bot subscribes to version 2 follow events and stores them", async (t) => {
-    const { followerHelper, tesManager } = kiaraBot;
+test("startup loads the store, checks the permission, and syncs once", async (t) => {
+    const { authPipeline, followerHelper, startBot, tesManager } = kiaraBot;
+    const originalPath = followerHelper.filePath;
+    const previousReady = [authPipeline.broadcasterAuthReady, authPipeline.botAuthReady];
+    const warnings = [];
+    let followerRequests = 0;
+    mockTokens(t);
+    t.mock.method(authPipeline.authData, "loadData", () => {});
+    t.mock.method(IncentiveHelper.prototype, "loadData", () => {});
+    t.mock.method(tesManager, "start", () => {});
+    t.mock.method(console, "warn", (...parts) => warnings.push(parts.join(" ")));
+    t.mock.method(console, "info", () => {});
+    axios.get = async (url) => {
+        const { pathname } = new URL(url);
+        if (pathname.endsWith("/validate")) {
+            return { data: { scopes: ["bits:read"] } };
+        }
+        if (pathname.endsWith("/channels/followers")) {
+            followerRequests += 1;
+            // The count mismatch keeps stored records, so the result shows whether load ran.
+            return { data: page([follower("1", "2021-01-01T00:00:00Z")], 5) };
+        }
+        return { data: { data: [] } };
+    };
+    followerHelper.filePath = path.join(TEMP_DIRECTORY, "startup-followers.json");
+    fs.writeFileSync(followerHelper.filePath, JSON.stringify({ 9: "2020-01-01T00:00:00Z" }));
+    try {
+        await startBot({ autoStartListener: false, setIntervalFn: () => null, clearIntervalFn: () => {} });
+        await flushPromises();
+        assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
+            1: "2021-01-01T00:00:00Z",
+            9: "2020-01-01T00:00:00Z"
+        });
+        assert.equal(warnings.some((line) => line.includes("lacks moderator:read:followers")), true);
+
+        await authPipeline.validateAccessToken();
+        await flushPromises();
+        assert.equal(followerRequests, 1, "later token validations must not sync again");
+    } finally {
+        followerHelper.filePath = originalPath;
+        [authPipeline.broadcasterAuthReady, authPipeline.botAuthReady] = previousReady;
+    }
+});
+
+test("the bot subscribes to version 2 follow events, stores them, and repairs at version 2", async (t) => {
+    const { authPipeline, followerHelper, tesManager } = kiaraBot;
+    const previousReady = authPipeline.broadcasterAuthReady;
+    const followCondition = { broadcaster_user_id: BROADCASTER_ID, moderator_user_id: BROADCASTER_ID };
     const originalPath = followerHelper.filePath;
     const subscriptions = new Map();
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -272,8 +408,23 @@ test("the bot subscribes to version 2 follow events and stores them", async (t) 
         subscribe: async (type, condition, version) => {
             subscriptions.set(type, { condition, version });
             return { id: type, type, condition };
-        }
+        },
+        getSubscriptions: async () => ({
+            data: [{
+                id: "channel.follow",
+                type: "channel.follow",
+                condition: followCondition,
+                status: "websocket_disconnected"
+            }]
+        }),
+        unsubscribe: async () => {}
     };
+    let requestCount = 0;
+    axios.get = async () => {
+        requestCount += 1;
+        return { data: { data: [] } };
+    };
+    authPipeline.broadcasterAuthReady = true;
 
     followerHelper.filePath = path.join(TEMP_DIRECTORY, "event-followers.json");
     followerHelper.load();
@@ -284,7 +435,7 @@ test("the bot subscribes to version 2 follow events and stores them", async (t) 
             t.mock.timers.tick(60000);
         }
         assert.deepEqual(subscriptions.get("channel.follow"), {
-            condition: { broadcaster_user_id: BROADCASTER_ID, moderator_user_id: BROADCASTER_ID },
+            condition: followCondition,
             version: "2"
         });
         assert.equal(subscriptions.get("channel.cheer").version, undefined);
@@ -296,7 +447,15 @@ test("the bot subscribes to version 2 follow events and stores them", async (t) 
         assert.deepEqual(JSON.parse(fs.readFileSync(followerHelper.filePath, "utf8")), {
             7: "2026-12-16T12:00:00Z"
         });
+        await flushPromises();
+        assert.equal(requestCount, 0, "a follow must not start the streak update, which requests stream status");
+
+        subscriptions.delete("channel.follow");
+        listeners.get("connection_lost")({ "channel.follow": { type: "channel.follow", condition: followCondition } });
+        await flushPromises();
+        assert.deepEqual(subscriptions.get("channel.follow"), { condition: followCondition, version: "2" });
     } finally {
+        authPipeline.broadcasterAuthReady = previousReady;
         TES._instance = previousInstance;
         followerHelper.filePath = originalPath;
     }
