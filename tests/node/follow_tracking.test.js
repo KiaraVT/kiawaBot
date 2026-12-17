@@ -14,9 +14,15 @@ process.env.BROADCASTER_ID = BROADCASTER_ID;
 process.env.AUTO_START_AUTH_LISTENER = "false";
 process.env.EVENT_MODE_PATH = path.join(TEMP_DIRECTORY, "eventMode.json");
 
-const { FOLLOWER_REQUEST_TIMEOUT_MS, FollowerHelper, hasFollowerScope } = await import("../../FollowerHelper.js");
+const {
+    FOLLOWER_REQUEST_TIMEOUT_MS,
+    FollowerHelper,
+    hasFollowerScope,
+    mergeFollowerList
+} = await import("../../FollowerHelper.js");
 const { default: IncentiveHelper } = await import("../../IncentiveHelper.js");
 const { writeJsonFileAtomicSync } = await import("../../fileUtils.js");
+const { TOKEN_VALIDATION_TIMEOUT_MS } = await import("../../pipelineUtils.js");
 const kiaraBot = await import("../../Kiara_bot.js");
 
 const BROADCASTER_TOKEN = "synthetic-broadcaster-token";
@@ -457,6 +463,42 @@ test("a file that cannot be set aside is never overwritten", async () => {
     assert.equal(fs.readFileSync(filePath, "utf8"), "{invalid");
 });
 
+test("mergeFollowerList applies a confirmed list without changing its inputs", () => {
+    const stored = new Map([
+        ["1", "2021-01-01T00:00:00.123Z"],
+        ["2", "2020-01-01T00:00:00.000Z"],
+        ["3", "2026-12-16T12:00:00.000Z"],
+        ["9", "2020-01-01T00:00:00.000Z"]
+    ]);
+    const fetched = new Map([
+        ["1", "2021-01-01T00:00:00.000Z"],
+        ["2", "2022-01-01T00:00:00.000Z"],
+        ["4", "2023-01-01T00:00:00.000Z"]
+    ]);
+    const before = [[...stored], [...fetched]];
+    const result = mergeFollowerList({ stored, fetched, total: 3, isSettled: true, liveUserIds: new Set(["3"]) });
+    assert.deepEqual(Object.fromEntries(result.followers), {
+        1: "2021-01-01T00:00:00.123Z",
+        2: "2022-01-01T00:00:00.000Z",
+        3: "2026-12-16T12:00:00.000Z",
+        4: "2023-01-01T00:00:00.000Z"
+    });
+    assert.equal(result.isConfirmed, true);
+    assert.equal(result.deletedCount, 1);
+    assert.deepEqual([[...stored], [...fetched]], before);
+});
+
+test("mergeFollowerList deletes nothing without one steady, matching total", () => {
+    const stored = new Map([["9", "2020-01-01T00:00:00.000Z"]]);
+    const fetched = new Map([["1", "2021-01-01T00:00:00.000Z"]]);
+    for (const [total, isSettled] of [[2, true], [1, false], [2, false]]) {
+        const result = mergeFollowerList({ stored, fetched, total, isSettled, liveUserIds: new Set() });
+        assert.deepEqual([...result.followers.keys()].sort(), ["1", "9"]);
+        assert.equal(result.isConfirmed, false);
+        assert.equal(result.deletedCount, 0);
+    }
+});
+
 test("hasFollowerScope reads the validated scope list", () => {
     assert.equal(hasFollowerScope({ scopes: ["bits:read", "moderator:read:followers"] }), true);
     assert.equal(hasFollowerScope({ scopes: ["bits:read"] }), false);
@@ -510,34 +552,18 @@ test("the bot sync requests follower pages through the broadcaster token", async
     }
 });
 
-test("the startup check warns when the follower permission is missing or unknown", async (t) => {
-    mockTokens(t);
-    const requestConfigs = [];
-    const originalWarn = console.warn;
+test("the startup check warns when the follower permission is missing or unknown", (t) => {
     const warnings = [];
-    console.warn = (...parts) => warnings.push(parts.join(" "));
-    try {
-        axios.get = async (url, config) => {
-            requestConfigs.push(config);
-            return { data: { scopes: ["moderator:read:followers"] } };
-        };
-        await kiaraBot.checkFollowerScope();
-        assert.equal(warnings.length, 0);
-        assert.equal(requestConfigs.length, 1);
-        assert.equal(requestConfigs[0].headers.Authorization, BROADCASTER_AUTHORIZATION);
-        assert.equal(requestConfigs[0].timeout, FOLLOWER_REQUEST_TIMEOUT_MS);
+    t.mock.method(console, "warn", (...parts) => warnings.push(parts.join(" ")));
+    kiaraBot.checkFollowerScope({ scopes: ["moderator:read:followers"] });
+    assert.equal(warnings.length, 0);
 
-        axios.get = async () => ({ data: { scopes: ["bits:read"] } });
-        await kiaraBot.checkFollowerScope();
-        assert.match(warnings[0], /lacks moderator:read:followers/);
+    kiaraBot.checkFollowerScope({ scopes: ["bits:read"] });
+    assert.match(warnings[0], /lacks moderator:read:followers/);
 
-        axios.get = async () => { throw new Error("network down"); };
-        await kiaraBot.checkFollowerScope();
-        assert.match(warnings[1], /Could not check/);
-        assert.equal(warnings.length, 2);
-    } finally {
-        console.warn = originalWarn;
-    }
+    kiaraBot.checkFollowerScope(null);
+    assert.match(warnings[1], /Could not check/);
+    assert.equal(warnings.length, 2);
 });
 
 test("startup loads the store, checks the permission, and syncs once", async (t) => {
@@ -545,6 +571,7 @@ test("startup loads the store, checks the permission, and syncs once", async (t)
     const originalPath = followerHelper.filePath;
     const previousReady = [authPipeline.broadcasterAuthReady, authPipeline.botAuthReady];
     const warnings = [];
+    const validationConfigs = [];
     let followerRequests = 0;
     mockTokens(t);
     t.mock.method(authPipeline.authData, "loadData", () => {});
@@ -552,10 +579,13 @@ test("startup loads the store, checks the permission, and syncs once", async (t)
     t.mock.method(tesManager, "start", () => {});
     t.mock.method(console, "warn", (...parts) => warnings.push(parts.join(" ")));
     t.mock.method(console, "info", () => {});
-    axios.get = async (url) => {
+    axios.get = async (url, config) => {
         const { pathname } = new URL(url);
         if (pathname.endsWith("/validate")) {
-            return { data: { scopes: ["bits:read"] } };
+            validationConfigs.push(config);
+            const isBroadcaster = config.headers.Authorization === BROADCASTER_AUTHORIZATION;
+            // Only the bot token has the permission, so using its result would hide the warning.
+            return { data: { scopes: [isBroadcaster ? "bits:read" : "moderator:read:followers"] } };
         }
         if (pathname.endsWith("/channels/followers")) {
             followerRequests += 1;
@@ -574,6 +604,13 @@ test("startup loads the store, checks the permission, and syncs once", async (t)
             9: "2020-01-01T00:00:00.000Z"
         });
         assert.equal(warnings.some((line) => line.includes("lacks moderator:read:followers")), true);
+        assert.deepEqual(
+            validationConfigs.map((config) => config.headers.Authorization),
+            [BROADCASTER_AUTHORIZATION, "Bearer synthetic-bot-token"],
+            "startup must validate each token once"
+        );
+        assert.equal(validationConfigs.every((config) => config.timeout === TOKEN_VALIDATION_TIMEOUT_MS), true);
+        assert.equal(TOKEN_VALIDATION_TIMEOUT_MS, 10000);
 
         await authPipeline.validateAccessToken();
         await flushPromises();

@@ -516,6 +516,70 @@ test("TwitchAuthPipeline - validateAccessToken validates both accounts and trigg
     assert.equal(initialValidationCalled, true);
 });
 
+/** Run startup validation and record each request with the result passed to the callback. */
+async function runInitialValidation(respond) {
+    const tokens = {
+        "twitchBroadcaster.access_token": "tok_broadcaster",
+        "twitchBroadcaster.refresh_token": "ref_broadcaster",
+        "twitchBot.access_token": "tok_bot",
+        "twitchBot.refresh_token": "ref_bot"
+    };
+    const requests = [];
+    const results = [];
+    const pipeline = new TwitchAuthPipeline({
+        authData: {
+            read: (field) => tokens[field],
+            update: (field, value) => { tokens[field] = value; }
+        },
+        axios: {
+            get: async (url, config) => {
+                const token = config.headers.Authorization.replace("Bearer ", "");
+                requests.push({ token, timeout: config.timeout });
+                return { data: respond(token) };
+            },
+            post: async () => ({ data: { access_token: "tok_renewed", refresh_token: "ref_renewed" } })
+        },
+        onInitialValidation: (validation) => results.push(validation)
+    });
+    await pipeline.validateAccessToken();
+    return { pipeline, requests, results };
+}
+
+test("TwitchAuthPipeline - initial validation passes on the broadcaster result without another request", async () => {
+    const { pipeline, requests, results } = await runInitialValidation((token) => ({ scopes: [token] }));
+    assert.deepEqual(results, [{ scopes: ["tok_broadcaster"] }]);
+    assert.deepEqual(requests, [
+        { token: "tok_broadcaster", timeout: 10000 },
+        { token: "tok_bot", timeout: 10000 }
+    ]);
+    await pipeline.validateAccessToken();
+    assert.equal(results.length, 1, "the callback must run once");
+});
+
+test("TwitchAuthPipeline - a renewed broadcaster token is validated once more", async () => {
+    const { requests, results } = await runInitialValidation((token) => {
+        if (token === "tok_broadcaster") {
+            // A timeout has no response and must renew the login like any failed check.
+            throw Object.assign(new Error("timeout of 10000ms exceeded"), { code: "ECONNABORTED" });
+        }
+        return { scopes: [token] };
+    });
+    assert.deepEqual(results, [{ scopes: ["tok_renewed"] }]);
+    assert.deepEqual(requests.map(({ token }) => token), ["tok_broadcaster", "tok_bot", "tok_renewed"]);
+    assert.equal(requests.at(-1).timeout, 10000);
+});
+
+test("TwitchAuthPipeline - a failed check after renewal keeps the renewed login ready", async () => {
+    const { pipeline, results } = await runInitialValidation((token) => {
+        if (token !== "tok_bot") {
+            throw new Error("network down");
+        }
+        return { scopes: [] };
+    });
+    assert.deepEqual(results, [null]);
+    assert.equal(pipeline.broadcasterAuthReady, true);
+});
+
 test("TwitchAuthPipeline - validateAccessToken refreshes expired tokens on 401", async () => {
     const mockAuthData = {
         data: {

@@ -102,6 +102,36 @@ function readStore(filePath) {
 }
 
 /**
+ * Merge a fetched follower list into the stored records. Deletions need one
+ * steady total that matches the received count, because Twitch can return a
+ * short list when the token lacks access or followers change during the read.
+ *
+ * @param {object} input Left unchanged.
+ * @param {Map<string, string>} input.stored
+ * @param {Map<string, string>} input.fetched
+ * @param {number} input.total
+ * @param {boolean} input.isSettled Whether every page reported the same total.
+ * @param {Set<string>} input.liveUserIds Users whose live records outrank the list.
+ * @returns {{followers: Map<string, string>, isConfirmed: boolean, deletedCount: number}}
+ */
+export function mergeFollowerList({ stored, fetched, total, isSettled, liveUserIds }) {
+    const followers = new Map(stored);
+    for (const [userId, followTime] of fetched) {
+        // The list has whole seconds, so a matching stored time is the more precise one.
+        if (!liveUserIds.has(userId) && !isSameSecond(followers.get(userId), followTime)) {
+            followers.set(userId, followTime);
+        }
+    }
+    if (!isSettled || fetched.size !== total) {
+        return { followers, isConfirmed: false, deletedCount: 0 };
+    }
+
+    const unfollowedIds = [...stored.keys()].filter((userId) => !fetched.has(userId) && !liveUserIds.has(userId));
+    unfollowedIds.forEach((userId) => followers.delete(userId));
+    return { followers, isConfirmed: true, deletedCount: unfollowedIds.length };
+}
+
+/**
  * Determine whether a Twitch token validation response grants follower reads.
  *
  * @param {{scopes?: string[] | null} | undefined} validation
@@ -295,38 +325,27 @@ export class FollowerHelper {
     }
 
     /**
-     * Merge a complete fetch. Deletions need one steady total that matches the
-     * received count, because Twitch can return a short list when the token
-     * lacks access or followers change during the read.
+     * Merge and save a fetched list. Only a confirmed list updates the sync time.
      *
      * @param {{fetched: Map<string, string>, total: number, isSettled: boolean}} followerList
      * @returns {void}
      */
     #applyFollowerList({ fetched, total, isSettled }) {
-        const followers = new Map(this.#followers);
-        for (const [userId, followTime] of fetched) {
-            // The list has whole seconds, so a matching stored time is the more precise one.
-            if (!this.#liveUserIds.has(userId) && !isSameSecond(followers.get(userId), followTime)) {
-                followers.set(userId, followTime);
-            }
-        }
-
-        const isConfirmed = isSettled && fetched.size === total;
+        const { followers, isConfirmed, deletedCount } = mergeFollowerList({
+            stored: this.#followers,
+            fetched,
+            total,
+            isSettled,
+            liveUserIds: this.#liveUserIds
+        });
         if (!isConfirmed) {
             this.logger.warn(
                 `[Followers] Twitch returned ${fetched.size} followers, reported ${total}, and `
                 + `${isSettled ? "kept" : "changed"} the total between pages. No records were deleted.`
             );
-            this.#save(followers, this.#lastSyncAt);
-            this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted 0.`);
-            return;
         }
-
-        const unfollowedIds = [...this.#followers.keys()]
-            .filter((userId) => !fetched.has(userId) && !this.#liveUserIds.has(userId));
-        unfollowedIds.forEach((userId) => followers.delete(userId));
-        this.#save(followers, this.utcNow());
-        this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted ${unfollowedIds.length}.`);
+        this.#save(followers, isConfirmed ? this.utcNow() : this.#lastSyncAt);
+        this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted ${deletedCount}.`);
     }
 
     /**

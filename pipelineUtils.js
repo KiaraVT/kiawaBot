@@ -19,6 +19,7 @@ export const TWITCH_AUTH_URL = process.env.TWITCH_AUTH_URL || "https://id.twitch
 export const TWITCH_TOKEN_URL = process.env.TWITCH_TOKEN_URL || "https://id.twitch.tv/oauth2/token";
 export const TWITCH_VALIDATE_URL = process.env.TWITCH_VALIDATE_URL || "https://id.twitch.tv/oauth2/validate";
 export const TWITCH_API_BASE_URL = process.env.TWITCH_API_BASE_URL || "https://api.twitch.tv/helix";
+export const TOKEN_VALIDATION_TIMEOUT_MS = 10 * 1000;
 
 /**
  * Creates a single-flight mutex runner.
@@ -292,7 +293,8 @@ export class TwitchAuthPipeline {
      * @param {string} [options.validateUrl]
      * @param {string} [options.authUrl]
      * @param {number} [options.cooldownMs]
-     * @param {() => void} [options.onInitialValidation]
+     * @param {(validation: object|null) => void} [options.onInitialValidation] Receives the broadcaster
+     *     validation response, or null when it is unknown.
      * @param {(reason: string, authUrl: string, accountKey?: string, accountName?: string) => Promise<void>|void} [options.notifyAuthRequired]
      */
     constructor(options = {}) {
@@ -591,21 +593,50 @@ export class TwitchAuthPipeline {
     }
 
     /**
+     * Requests the Twitch validation response for an account's current token.
+     *
+     * @param {string} accountKey
+     * @returns {Promise<object>}
+     */
+    async requestValidation(accountKey) {
+        const token = this.authData?.read?.(`${accountKey}.access_token`);
+        const response = await this.axios.get(this.validateUrl, {
+            headers: { Authorization: "Bearer " + (token || "") },
+            timeout: TOKEN_VALIDATION_TIMEOUT_MS
+        });
+        return response?.data ?? {};
+    }
+
+    /**
+     * Reads the validation response after a renewal. A failure leaves the
+     * account ready, because Twitch has just issued its token.
+     *
+     * @param {string} accountKey
+     * @param {string} accountName
+     * @returns {Promise<object|null>}
+     */
+    async validateRenewedAccount(accountKey, accountName) {
+        try {
+            return await this.requestValidation(accountKey);
+        } catch (error) {
+            console.warn(`[Auth] Unable to validate renewed ${accountName} token:`, formatAxiosError(error));
+            return null;
+        }
+    }
+
+    /**
      * Validates a single account against the Twitch validate endpoint.
      *
      * @param {string} accountKey
      * @param {string} accountName
-     * @returns {Promise<boolean>}
+     * @returns {Promise<object|null>} The validation response, or null when the account is not valid.
      */
     async validateSingleAccount(accountKey, accountName, autoRefresh = true) {
-        const token = this.authData?.read?.(`${accountKey}.access_token`);
         try {
-            await this.axios.get(this.validateUrl, {
-                headers: { Authorization: "Bearer " + (token || "") }
-            });
+            const validation = await this.requestValidation(accountKey);
             if (accountKey === "twitchBroadcaster") this.broadcasterAuthReady = true;
             if (accountKey === "twitchBot") this.botAuthReady = true;
-            return true;
+            return validation;
         } catch (error) {
             console.warn(`[Auth] Unable to validate ${accountName} token:`, formatAxiosError(error));
             if (accountKey === "twitchBroadcaster") this.broadcasterAuthReady = false;
@@ -615,10 +646,10 @@ export class TwitchAuthPipeline {
                 if (refreshRes?.refreshed) {
                     if (accountKey === "twitchBroadcaster") this.broadcasterAuthReady = true;
                     if (accountKey === "twitchBot") this.botAuthReady = true;
-                    return true;
+                    return await this.validateRenewedAccount(accountKey, accountName) ?? {};
                 }
             }
-            return false;
+            return null;
         }
     }
 
@@ -635,20 +666,22 @@ export class TwitchAuthPipeline {
                 this.validateSingleAccount("twitchBot", "Bot", false)
             ]);
 
-            const broadcasterValid = broadcasterResult.status === "fulfilled" && broadcasterResult.value;
-            const botValid = botResult.status === "fulfilled" && botResult.value;
+            const broadcasterValidation = broadcasterResult.status === "fulfilled" ? broadcasterResult.value : null;
+            const botValidation = botResult.status === "fulfilled" ? botResult.value : null;
 
-            if (!broadcasterValid) {
+            if (!broadcasterValidation) {
                 await this.refreshAccount("twitchBroadcaster", "Broadcaster");
             }
-            if (!botValid) {
+            if (!botValidation) {
                 await this.refreshAccount("twitchBot", "Bot");
             }
 
             if (this.broadcasterAuthReady && this.botAuthReady) {
                 if (!this.initialValidationHandled) {
                     this.initialValidationHandled = true;
-                    this.onInitialValidation();
+                    this.onInitialValidation(
+                        broadcasterValidation ?? await this.validateRenewedAccount("twitchBroadcaster", "Broadcaster")
+                    );
                 }
             }
         });

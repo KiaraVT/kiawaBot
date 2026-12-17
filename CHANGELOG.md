@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added follow tracking in `data/followers.json`, which maps Twitch user IDs to UTC follow times with up to millisecond precision. Follow events update it while the bot runs, and each startup syncs it with the full Twitch follower list. The sync deletes unfollowers only when every page reports the same total and that total matches the received count. `lastSyncAt` records the last such sync, and the bot logs its age at startup. The bot warns at startup when the broadcaster token lacks `moderator:read:followers`.
 
 ### Changed
+- Twitch token checks now fail after 10 seconds without a reply. A timeout counts as a failed check, so the bot renews the login. The checks run at startup and every 10 minutes for both accounts.
 - Updated the `abuzucom/agents-personas` review engine from `v1.0.0` to `v1.6.2`, pinned at commit `9d9b9e719975ee42e0add010fb51ac068f5eeda8`. The `uses:` pins and the `personas_ref` inputs in both persona callers now carry that commit.
 - Refreshed the embedded `QUALITY.md` and `AUDIT.md` policy text to match the `agents-personas` `v1.6.2` release, and updated the policy drift digests for both files. The `generay`, `adorno`, and `havel` policy files did not change upstream.
 - Documented the upstream failure comment. The engine posts one comment with the marker `persona-review-failed: <check name>` when a review ends without a verdict. The annotation job does not annotate that comment.

@@ -524,8 +524,8 @@ const authPipeline = new TwitchAuthPipeline({
     validateUrl: TWITCH_VALIDATE_URL,
     authUrl: TWITCH_AUTH_URL,
     cooldownMs: 10000,
-    onInitialValidation: () => {
-        handleInitialAuthValidation();
+    onInitialValidation: (broadcasterValidation) => {
+        handleInitialAuthValidation(broadcasterValidation);
     },
     notifyAuthRequired: async (reason, authUrl, accountKey, accountName) => {
         if (process.env.AUTO_START_AUTH_LISTENER !== "false") {
@@ -1036,7 +1036,7 @@ function handleIncentiveFileStatusChange(status) {
 }
 
 //Things to do when the Twitch auth is initially validated
-function handleInitialAuthValidation() {
+function handleInitialAuthValidation(broadcasterValidation) {
     //as an example, we'll fetch the channel info once we know the token's good to show the API is working
     getChannelInfo(broadcasterID)
         .then(channel_data => {
@@ -1045,28 +1045,25 @@ function handleInitialAuthValidation() {
         .catch(error => {
             console.error('[Auth] Failed to fetch initial channel data:', formatAxiosError(error));
         });
-    // Both calls catch and log their own failures.
-    checkFollowerScope();
+    checkFollowerScope(broadcasterValidation);
+    // The sync catches and logs its own failures.
     followerHelper.sync();
 }
 
 /**
  * Warn when the broadcaster token cannot read followers.
  *
- * @returns {Promise<void>}
+ * @param {{scopes?: string[] | null} | null} validation Null when the token could not be checked.
+ * @returns {void}
  */
-async function checkFollowerScope() {
-    try {
-        const response = await axios.get(TWITCH_VALIDATE_URL, {
-            headers: { "Authorization": "Bearer " + authData.read("twitchBroadcaster.access_token") },
-            timeout: FOLLOWER_REQUEST_TIMEOUT_MS
-        });
-        if (!hasFollowerScope(response.data)) {
-            console.warn(`[Followers] The broadcaster token lacks ${FOLLOWER_SCOPE}. `
-                + "Reauthorize the broadcaster account to track follows.");
-        }
-    } catch (error) {
-        console.warn(`[Followers] Could not check the broadcaster token for ${FOLLOWER_SCOPE}:`, formatAxiosError(error));
+function checkFollowerScope(validation) {
+    if (!validation) {
+        console.warn(`[Followers] Could not check the broadcaster token for ${FOLLOWER_SCOPE}.`);
+        return;
+    }
+    if (!hasFollowerScope(validation)) {
+        console.warn(`[Followers] The broadcaster token lacks ${FOLLOWER_SCOPE}. `
+            + "Reauthorize the broadcaster account to track follows.");
     }
 }
 //start up the incentive handler
