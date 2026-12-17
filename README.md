@@ -74,6 +74,7 @@ KiaraBot supports built-in and user-defined chat commands:
 | `!addcommand` | `<tag> <response>` | Mods / Streamer | Registers a new custom command (invoked via `!<tag>`). |
 | `!editcommand` | `<tag> <response>` | Mods / Streamer | Updates an existing custom command's response text. |
 | `!so` | `<channel>` | VIPs / Mods | Generates a shoutout link for a featured streamer. |
+| `!followage` | None | Everyone | Shows how long the sender has been following. Each user can use it once every five minutes. |
 | `!duel` | `[user]` | Everyone | Initiates or accepts a chat minigame duel between viewers. |
 | `!addincentive` | `<amount>` | Mods / Streamer | Adds a contribution amount toward the active stream goal. |
 | `!updateincentive` | `<command> <goal>` | Mods / Streamer | Configures the incentive trigger command name and target amount. |

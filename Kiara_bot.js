@@ -73,6 +73,12 @@ import {
     parseChatCommand,
     shouldProcessChatCommand
 } from "./EventModeHelper.js";
+import {
+    FOLLOWAGE_REQUEST_TIMEOUT_MS,
+    FOLLOWER_SCOPE,
+    FollowageHelper,
+    hasFollowerScope
+} from "./FollowageHelper.js";
 import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
 import {
     TimedMessagesScheduler,
@@ -633,6 +639,7 @@ export {
 // Test-only seams for deterministic behavioral coverage.
 export {
     apiGetRequest,
+    checkFollowerScope,
     getActiveDuelTimeoutCount,
     getDuelQueueLength,
     processDuelQueue,
@@ -1035,11 +1042,39 @@ function handleInitialAuthValidation() {
         .catch(error => {
             console.error('[Auth] Failed to fetch initial channel data:', formatAxiosError(error));
         });
+    checkFollowerScope();
+}
 
+/**
+ * Warn when the broadcaster token cannot read followers, because !followage
+ * reports neither missing access nor failed lookups in chat.
+ *
+ * @returns {Promise<void>}
+ */
+async function checkFollowerScope() {
+    try {
+        const response = await axios.get(TWITCH_VALIDATE_URL, {
+            headers: { "Authorization": "Bearer " + authData.read("twitchBroadcaster.access_token") },
+            timeout: FOLLOWAGE_REQUEST_TIMEOUT_MS
+        });
+        if (!hasFollowerScope(response.data)) {
+            console.warn(`[Followage] The broadcaster token lacks ${FOLLOWER_SCOPE}. `
+                + "Reauthorize the broadcaster account to use !followage.");
+        }
+    } catch (error) {
+        console.warn(`[Followage] Could not check the broadcaster token for ${FOLLOWER_SCOPE}:`, formatAxiosError(error));
+    }
 }
 //start up the incentive handler
 const incentiveData = new IncentiveHelper();
 const quoteData = new QuoteHelper(quote_Path, writeAtomicSync);
+const followageHelper = new FollowageHelper({
+    fetchFollowers: (userId) => apiGetRequest(
+        "channels/followers",
+        { broadcaster_id: broadcasterID, user_id: userId },
+        FOLLOWAGE_REQUEST_TIMEOUT_MS
+    )
+});
 
 async function startBot(options = {}) {
     if (options && typeof options === "object") {
@@ -2755,6 +2790,15 @@ async function messageHandler(tags, options = {}) {
 
     if (command === "!timeradd" || command === "!timerremove" || command === "!timerlist") {
         await handleTimerCommand(command, args, { channel, ismod, notify });
+        return;
+    }
+
+    if (command === "!followage") {
+        // Only the bare command looks up a follow time. Returning either way
+        // keeps a custom command with the same tag from answering.
+        if (args.length === 1) {
+            await followageHelper.handle({ userId: user_id, userName: channel, isBroadcaster: isbroadcaster, notify });
+        }
         return;
     }
 
