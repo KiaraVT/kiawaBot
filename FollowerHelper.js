@@ -45,20 +45,6 @@ function isSameSecond(storedTime, fetchedTime) {
 }
 
 /**
- * Pick the later sync time, so a slow host clock cannot move the record back.
- *
- * @param {string | null} storedTime
- * @param {string} newTime
- * @returns {string}
- */
-function pickLaterTime(storedTime, newTime) {
-    if (storedTime === null) {
-        return newTime;
-    }
-    return parseIsoDateTime(storedTime) > parseIsoDateTime(newTime) ? storedTime : newTime;
-}
-
-/**
  * Determine whether a value is a plain JSON object.
  *
  * @param {unknown} value
@@ -339,7 +325,7 @@ export class FollowerHelper {
         const unfollowedIds = [...this.#followers.keys()]
             .filter((userId) => !fetched.has(userId) && !this.#liveUserIds.has(userId));
         unfollowedIds.forEach((userId) => followers.delete(userId));
-        this.#save(followers, pickLaterTime(this.#lastSyncAt, this.utcNow()));
+        this.#save(followers, this.utcNow());
         this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted ${unfollowedIds.length}.`);
     }
 

@@ -133,7 +133,7 @@ The bot keeps current followers in `data/followers.json`. It stores no names, an
 - `followers` maps Twitch user IDs to UTC follow times.
 - Follow times have millisecond precision when a follow event supplied them. Times from the follower list have whole seconds, because Twitch provides no more. A sync keeps the stored milliseconds when both times fall in the same second.
 - A leap second, `23:59:60` UTC, is stored as `23:59:59.999`.
-- `lastSyncAt` is the last time the records matched the full Twitch list. It is `null` before the first full sync, and it never moves back. The bot logs its age at startup, or a clock warning when the time is in the future.
+- `lastSyncAt` is the last time the records matched the full Twitch list. It is `null` before the first full sync. The bot logs its age at startup, or a clock warning when the time is in the future. The next full sync replaces a future time.
 
 - Follow events add or update one record while the bot runs. They do not affect attendance streaks.
 - Each bot startup reads the full follower list from Twitch, adds missing records, and corrects follow times.

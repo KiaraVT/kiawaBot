@@ -340,7 +340,7 @@ test("leap seconds accept padding and a lowercase zone like other times", () => 
     assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped });
 });
 
-test("a future sync time is reported as a clock problem and never moves back", async () => {
+test("a future sync time is reported as a clock problem and replaced by a full sync", async () => {
     const futureSyncAt = "2026-12-22T12:00:00.000Z";
     const { helper, filePath, logs } = createHarness({
         stored: {},
@@ -349,8 +349,8 @@ test("a future sync time is reported as a clock problem and never moves back", a
     });
     assert.equal(logs.some((line) => line.includes(`${futureSyncAt} (in the future; check the host clock)`)), true);
     assert.equal(await helper.sync(), true);
-    assert.equal(helper.lastSyncAt, futureSyncAt);
-    assert.deepEqual(readJson(filePath), store({ 1: "2021-01-01T00:00:00.000Z" }, futureSyncAt));
+    assert.equal(helper.lastSyncAt, NOW);
+    assert.deepEqual(readJson(filePath), store({ 1: "2021-01-01T00:00:00.000Z" }, NOW));
 });
 
 test("a full sync advances an earlier sync time", async () => {
