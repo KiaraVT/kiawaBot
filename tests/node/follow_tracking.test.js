@@ -332,6 +332,46 @@ test("leap seconds are clamped in live follows, Twitch pages, and stored files",
     assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped, 4: clamped });
 });
 
+test("leap seconds accept padding and a lowercase zone like other times", () => {
+    const clamped = "2016-12-31T23:59:59.999Z";
+    const { helper, read } = createHarness({ stored: '{"1":" 2016-12-31T23:59:60Z "}' });
+    helper.recordFollow("2", " 2016-12-31T23:59:60Z ");
+    helper.recordFollow("3", "2016-12-31T23:59:60z");
+    assert.deepEqual(read(), { 1: clamped, 2: clamped, 3: clamped });
+});
+
+test("a future sync time is reported as a clock problem and never moves back", async () => {
+    const futureSyncAt = "2026-12-22T12:00:00.000Z";
+    const { helper, filePath, logs } = createHarness({
+        stored: {},
+        lastSyncAt: futureSyncAt,
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1)
+    });
+    assert.equal(logs.some((line) => line.includes(`${futureSyncAt} (in the future; check the host clock)`)), true);
+    assert.equal(await helper.sync(), true);
+    assert.equal(helper.lastSyncAt, futureSyncAt);
+    assert.deepEqual(readJson(filePath), store({ 1: "2021-01-01T00:00:00.000Z" }, futureSyncAt));
+});
+
+test("a full sync advances an earlier sync time", async () => {
+    const { helper } = createHarness({
+        stored: {},
+        lastSyncAt: "2026-12-01T00:00:00.000Z",
+        fetchPage: async () => page([follower("1", "2021-01-01T00:00:00Z")], 1)
+    });
+    await helper.sync();
+    assert.equal(helper.lastSyncAt, NOW);
+});
+
+test("an empty list with a zero total clears the store and records the sync time", async () => {
+    const { helper, filePath } = createHarness({
+        stored: { 9: "2020-01-01T00:00:00.000Z" },
+        fetchPage: async () => page([], 0)
+    });
+    assert.equal(await helper.sync(), true);
+    assert.deepEqual(readJson(filePath), store({}, NOW));
+});
+
 test("a :60 time outside a real leap second is rejected", () => {
     const { helper, filePath, logs } = createHarness();
     const errorsBefore = logs.length;

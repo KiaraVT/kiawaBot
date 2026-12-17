@@ -13,7 +13,7 @@ const SYNC_MAX_RETRIES = 3;
 // The shared backoff doubles before the first wait, so this gives 1, 2, and 4 seconds.
 const SYNC_RETRY_BASE_DELAY_MS = 500;
 const JSON_OPTIONS = { spaces: 2, EOL: "\n" };
-const LEAP_SECOND_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}):60(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const LEAP_SECOND_PATTERN = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}):60(?:\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
 const ISO_SECOND_LENGTH = "2026-12-16T12:00:00".length;
 
 /**
@@ -24,7 +24,7 @@ const ISO_SECOND_LENGTH = "2026-12-16T12:00:00".length;
  * @returns {string | null} Null when the time is missing or invalid.
  */
 function normalizeFollowTime(followedAt) {
-    const leapSecond = typeof followedAt === "string" ? LEAP_SECOND_PATTERN.exec(followedAt) : null;
+    const leapSecond = typeof followedAt === "string" ? LEAP_SECOND_PATTERN.exec(followedAt.trim()) : null;
     if (!leapSecond) {
         return parseIsoDateTime(followedAt)?.toISO() ?? null;
     }
@@ -42,6 +42,20 @@ function normalizeFollowTime(followedAt) {
  */
 function isSameSecond(storedTime, fetchedTime) {
     return storedTime?.slice(0, ISO_SECOND_LENGTH) === fetchedTime.slice(0, ISO_SECOND_LENGTH);
+}
+
+/**
+ * Pick the later sync time, so a slow host clock cannot move the record back.
+ *
+ * @param {string | null} storedTime
+ * @param {string} newTime
+ * @returns {string}
+ */
+function pickLaterTime(storedTime, newTime) {
+    if (storedTime === null) {
+        return newTime;
+    }
+    return parseIsoDateTime(storedTime) > parseIsoDateTime(newTime) ? storedTime : newTime;
 }
 
 /**
@@ -178,10 +192,11 @@ export class FollowerHelper {
             this.logger.info("[Followers] No full sync has been recorded.");
             return;
         }
-        const age = parseIsoDateTime(this.#lastSyncAt).toRelative({
-            base: parseIsoDateTime(this.utcNow()),
-            locale: "en"
-        });
+        const syncTime = parseIsoDateTime(this.#lastSyncAt);
+        const currentTime = parseIsoDateTime(this.utcNow());
+        const age = syncTime > currentTime
+            ? "in the future; check the host clock"
+            : syncTime.toRelative({ base: currentTime, locale: "en" });
         this.logger.info(`[Followers] Last full sync: ${this.#lastSyncAt} (${age}).`);
     }
 
@@ -324,7 +339,7 @@ export class FollowerHelper {
         const unfollowedIds = [...this.#followers.keys()]
             .filter((userId) => !fetched.has(userId) && !this.#liveUserIds.has(userId));
         unfollowedIds.forEach((userId) => followers.delete(userId));
-        this.#save(followers, this.utcNow());
+        this.#save(followers, pickLaterTime(this.#lastSyncAt, this.utcNow()));
         this.logger.info(`[Followers] Sync stored ${followers.size} followers and deleted ${unfollowedIds.length}.`);
     }
 
