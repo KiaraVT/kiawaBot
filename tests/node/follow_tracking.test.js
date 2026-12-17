@@ -278,6 +278,10 @@ test("hasFollowerScope reads the validated scope list", () => {
     assert.equal(hasFollowerScope(undefined), false);
 });
 
+test("the bot stores followers in the documented, Git-ignored location", () => {
+    assert.equal(kiaraBot.followerHelper.filePath, "./data/followers.json");
+});
+
 test("the bot sync requests follower pages through the broadcaster token", async (t) => {
     mockTokens(t);
     const { followerHelper, authPipeline } = kiaraBot;
@@ -322,18 +326,20 @@ test("the bot sync requests follower pages through the broadcaster token", async
 
 test("the startup check warns when the follower permission is missing or unknown", async (t) => {
     mockTokens(t);
-    const authorizations = [];
+    const requestConfigs = [];
     const originalWarn = console.warn;
     const warnings = [];
     console.warn = (...parts) => warnings.push(parts.join(" "));
     try {
         axios.get = async (url, config) => {
-            authorizations.push(config.headers.Authorization);
+            requestConfigs.push(config);
             return { data: { scopes: ["moderator:read:followers"] } };
         };
         await kiaraBot.checkFollowerScope();
         assert.equal(warnings.length, 0);
-        assert.deepEqual(authorizations, [BROADCASTER_AUTHORIZATION]);
+        assert.equal(requestConfigs.length, 1);
+        assert.equal(requestConfigs[0].headers.Authorization, BROADCASTER_AUTHORIZATION);
+        assert.equal(requestConfigs[0].timeout, FOLLOWER_REQUEST_TIMEOUT_MS);
 
         axios.get = async () => ({ data: { scopes: ["bits:read"] } });
         await kiaraBot.checkFollowerScope();
