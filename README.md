@@ -117,6 +117,19 @@ Set `TIMED_MESSAGES_ENABLED=false` to keep the bot running without timed posts. 
 
 ---
 
+## Follow Tracking
+
+The bot keeps current followers in `data/followers.json`, as Twitch user IDs mapped to UTC follow times. It stores no names, and Git ignores the `data/` directory. No chat command reads the file.
+
+- Follow events add or update one record while the bot runs. They do not affect attendance streaks.
+- Each bot startup reads the full follower list from Twitch, adds missing records, and corrects follow times.
+- The startup sync deletes people who no longer follow only when the number of followers received matches the total Twitch reports. Otherwise it logs a warning and deletes nothing.
+- A failed sync retries up to three times, then logs the failure and waits for the next startup.
+- An unreadable file is renamed with a `.corrupted` suffix and rebuilt from Twitch.
+- The broadcaster token needs `moderator:read:followers`. The bot logs a warning at startup when the token lacks it.
+
+---
+
 ## Web Dashboard and API Endpoints
 
 The web server (`http://127.0.0.1:8081`) exposes the following endpoints:

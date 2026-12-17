@@ -8,6 +8,7 @@ import jsonfile from "jsonfile";
 import { DEFAULT_OVERLAY_PORT, DEFAULT_WEB_PORT } from './webserver/ports.js';
 const quote_Path = './data/quotes.json';
 const streak_Path = './data/streaks.json';
+const follower_Path = './data/followers.json';
 const command_Path = resolveCommandPath();
 const isMainModule = Boolean(process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]));
 
@@ -73,6 +74,13 @@ import {
     parseChatCommand,
     shouldProcessChatCommand
 } from "./EventModeHelper.js";
+import {
+    FOLLOWER_PAGE_SIZE,
+    FOLLOWER_REQUEST_TIMEOUT_MS,
+    FOLLOWER_SCOPE,
+    FollowerHelper,
+    hasFollowerScope
+} from "./FollowerHelper.js";
 import { writeJsonFileAtomicSync as writeAtomicSync } from "./fileUtils.js";
 import {
     TimedMessagesScheduler,
@@ -633,6 +641,8 @@ export {
 // Test-only seams for deterministic behavioral coverage.
 export {
     apiGetRequest,
+    checkFollowerScope,
+    followerHelper,
     getActiveDuelTimeoutCount,
     getDuelQueueLength,
     processDuelQueue,
@@ -1035,11 +1045,40 @@ function handleInitialAuthValidation() {
         .catch(error => {
             console.error('[Auth] Failed to fetch initial channel data:', formatAxiosError(error));
         });
+    // Both calls catch and log their own failures.
+    checkFollowerScope();
+    followerHelper.sync();
+}
 
+/**
+ * Warn when the broadcaster token cannot read followers.
+ *
+ * @returns {Promise<void>}
+ */
+async function checkFollowerScope() {
+    try {
+        const response = await axios.get(TWITCH_VALIDATE_URL, {
+            headers: { "Authorization": "Bearer " + authData.read("twitchBroadcaster.access_token") },
+            timeout: FOLLOWER_REQUEST_TIMEOUT_MS
+        });
+        if (!hasFollowerScope(response.data)) {
+            console.warn(`[Followers] The broadcaster token lacks ${FOLLOWER_SCOPE}. `
+                + "Reauthorize the broadcaster account to track follows.");
+        }
+    } catch (error) {
+        console.warn(`[Followers] Could not check the broadcaster token for ${FOLLOWER_SCOPE}:`, formatAxiosError(error));
+    }
 }
 //start up the incentive handler
 const incentiveData = new IncentiveHelper();
 const quoteData = new QuoteHelper(quote_Path, writeAtomicSync);
+const followerHelper = new FollowerHelper(follower_Path, {
+    fetchPage: (cursor) => apiGetRequest(
+        "channels/followers",
+        { broadcaster_id: broadcasterID, first: FOLLOWER_PAGE_SIZE, after: cursor },
+        FOLLOWER_REQUEST_TIMEOUT_MS
+    )
+});
 
 async function startBot(options = {}) {
     if (options && typeof options === "object") {
@@ -1059,6 +1098,7 @@ async function startBot(options = {}) {
     }
     authData.statusCallback = handleAuthFileStatusChange;
     authData.loadData();
+    followerHelper.load();
     const validationPromise = validateAccessToken();
     startValidationTicker();
     incentiveData.statusCallback = handleIncentiveFileStatusChange;
@@ -1081,6 +1121,9 @@ async function startBot(options = {}) {
 // }
 
 //LISTENING SECTION
+
+// Twitch retired version 1 of these types. Every other type uses the TES default.
+const SUBSCRIPTION_VERSIONS = Object.freeze({ "channel.follow": "2" });
 
 class TesManager {
     // TES doesn't provide strong typing, so some of these could be more detailed if we wanted to put in the effort.
@@ -1190,7 +1233,7 @@ class TesManager {
                         this.#repairSubscriptions();
                     }
                     else {
-                        const subscription = await this.#tes.subscribe(type, condition);
+                        const subscription = await this.#tes.subscribe(type, condition, SUBSCRIPTION_VERSIONS[type]);
                         console.log(`Subscription to event type ${type} successful`, subscription);
                         this.#subscriptionByType[subscription.type] = subscription;
                     }
@@ -1366,7 +1409,7 @@ class TesManager {
                         console.log('We are inside the last if statement');
                         try {
                             console.log(`Repairing EventSub subscriptions: recreating ${type} with ${JSON.stringify(fallbackCondition)}`);
-                            const hailMary = await this.#tes.subscribe(type, fallbackCondition);
+                            const hailMary = await this.#tes.subscribe(type, fallbackCondition, SUBSCRIPTION_VERSIONS[type]);
                             this.#subscriptionByType[type] = hailMary;
                         }
                         catch (e) {
@@ -1870,11 +1913,9 @@ function sendToAllChatWidgets(data) {
 /***************************************
  *          New Follower               *
  ***************************************/
-/* tesManager.queueSubscription("channel.follow", subConditionMod, event => {
-    // Handle received New Follower events
-    // console.log(event);
-    updateStreaksSafely(event?.user_id, event?.user_name);
-}); */
+tesManager.queueSubscription("channel.follow", subConditionMod, event => {
+    followerHelper.recordFollow(event?.user_id, event?.followed_at);
+});
 
 /***************************************
  *          Cheer (Bits)               *
