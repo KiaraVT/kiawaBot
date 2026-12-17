@@ -580,6 +580,32 @@ test("TwitchAuthPipeline - a failed check after renewal keeps the renewed login 
     assert.equal(pipeline.broadcasterAuthReady, true);
 });
 
+test("TwitchAuthPipeline - validateSingleAccount returns an empty result when the check after renewal fails", async () => {
+    const tokens = {
+        "twitchBroadcaster.access_token": "tok_broadcaster",
+        "twitchBroadcaster.refresh_token": "ref_broadcaster"
+    };
+    const checkedTokens = [];
+    const pipeline = new TwitchAuthPipeline({
+        authData: {
+            read: (field) => tokens[field],
+            update: (field, value) => { tokens[field] = value; }
+        },
+        axios: {
+            get: async (url, config) => {
+                checkedTokens.push(config.headers.Authorization);
+                throw new Error("network down");
+            },
+            post: async () => ({ data: { access_token: "tok_renewed", refresh_token: "ref_renewed" } })
+        }
+    });
+
+    // A null result means the account is not valid, which is wrong after a successful renewal.
+    assert.deepEqual(await pipeline.validateSingleAccount("twitchBroadcaster", "Broadcaster"), {});
+    assert.equal(pipeline.broadcasterAuthReady, true);
+    assert.deepEqual(checkedTokens, ["Bearer tok_broadcaster", "Bearer tok_renewed"]);
+});
+
 test("TwitchAuthPipeline - validateAccessToken refreshes expired tokens on 401", async () => {
     const mockAuthData = {
         data: {
