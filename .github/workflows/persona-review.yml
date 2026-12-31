@@ -109,7 +109,7 @@ jobs:
       checks: write
       contents: read
       pull-requests: write
-    uses: abuzucom/agents-personas/.github/workflows/foucault-security-review.yml@9d9b9e719975ee42e0add010fb51ac068f5eeda8
+    uses: abuzucom/agents-personas/.github/workflows/foucault-security-review.yml@e66cbfd223eecf1172cb9bcefe9e4f8038acb631
     with:
       personas_ref: "9d9b9e719975ee42e0add010fb51ac068f5eeda8"
       pr_number: ${{ needs.resolve.outputs.pr_number }}
